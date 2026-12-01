@@ -1,0 +1,478 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  CablesPayload,
+  ConnectionFlow,
+  EngineStatus,
+  GroundStation,
+  HomeLocation,
+  PrivacyReport,
+  ReplayFrame,
+  SessionRecord,
+  TracerouteResult,
+} from '../types/network';
+
+const DEFAULT_HOME: HomeLocation = {
+  city: 'Mianwali',
+  country: 'Pakistan',
+  country_code: 'PK',
+  lat: 32.5839,
+  lng: 71.537,
+  public_ip: '',
+  auto_detect: true,
+};
+
+const DEFAULT_PRIVACY: PrivacyReport = {
+  overall_score: 100,
+  overall_grade: 'A+',
+  total_flows: 0,
+  normal_flows: 0,
+  cdn_flows: 0,
+  tracker_flows: 0,
+  unencrypted_flows: 0,
+  apps: [],
+  sites: [],
+};
+
+export interface BandwidthPoint {
+  ts: number;
+  bpsIn: number;
+  bpsOut: number;
+}
+
+export function useNetScope() {
+  const [connected, setConnected] = useState(false);
+  const [status, setStatus] = useState<EngineStatus | null>(null);
+  const [home, setHome] = useState<HomeLocation>(DEFAULT_HOME);
+  const [flowsMap, setFlowsMap] = useState<Map<string, ConnectionFlow>>(() => new Map());
+  const [privacy, setPrivacy] = useState<PrivacyReport>(DEFAULT_PRIVACY);
+  const [bandwidth, setBandwidth] = useState<{ bps_in: number; bps_out: number }>({
+    bps_in: 0,
+    bps_out: 0,
+  });
+  const [bwHistory, setBwHistory] = useState<BandwidthPoint[]>([]);
+  const [activeTrace, setActiveTrace] = useState<TracerouteResult | null>(null);
+  const [cables, setCables] = useState<CablesPayload | null>(null);
+  const [groundStations, setGroundStations] = useState<GroundStation[]>([]);
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+
+  // Replay mode state
+  const [replaySession, setReplaySession] = useState<SessionRecord | null>(null);
+  const [replayFrames, setReplayFrames] = useState<ReplayFrame[]>([]);
+  const [replayIndex, setReplayIndex] = useState(0);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState<number>(1);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimer = useRef<number | null>(null);
+
+  const fetchSessions = useCallback(async () => {
+    try {
+      const res = await fetch('/api/sessions');
+      if (res.ok) {
+        const data = await res.json();
+        setSessions(data.sessions || []);
+      }
+    } catch {
+      // ignore offline transient
+    }
+  }, []);
+
+  const fetchCables = useCallback(async () => {
+    try {
+      const res = await fetch('/api/cables');
+      if (res.ok) {
+        const data = await res.json();
+        setCables(data);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const fetchGroundStations = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ground-stations');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.stations)) {
+          setGroundStations(data.stations);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Connect WebSocket with automatic exponential backoff
+  useEffect(() => {
+    let disposed = false;
+    let attempt = 0;
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/ws/live`;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        attempt = 0;
+        setConnected(true);
+      };
+
+      ws.onmessage = (evt) => {
+        if (evt.data === 'pong') return;
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'init_state') {
+            if (msg.status) {
+              setStatus(msg.status);
+              if (msg.status.home) setHome(msg.status.home);
+            }
+            if (Array.isArray(msg.flows)) {
+              const next = new Map<string, ConnectionFlow>();
+              for (const f of msg.flows) next.set(f.flow_id, f);
+              setFlowsMap(next);
+            }
+            if (msg.privacy) setPrivacy(msg.privacy);
+            if (msg.bandwidth) setBandwidth(msg.bandwidth);
+          } else if (msg.type === 'flow_delta') {
+            const hasChanges =
+              (msg.added && msg.added.length > 0) ||
+              (msg.updated && msg.updated.length > 0) ||
+              (msg.expired && msg.expired.length > 0);
+            if (hasChanges) {
+              setFlowsMap((prev) => {
+                const next = new Map(prev);
+                if (Array.isArray(msg.added)) {
+                  for (const f of msg.added) next.set(f.flow_id, f);
+                }
+                if (Array.isArray(msg.updated)) {
+                  for (const f of msg.updated) next.set(f.flow_id, f);
+                }
+                if (Array.isArray(msg.expired)) {
+                  for (const fid of msg.expired) next.delete(fid);
+                }
+                return next;
+              });
+            }
+            if (msg.privacy) setPrivacy(msg.privacy);
+            if (msg.bandwidth) {
+              setBandwidth(msg.bandwidth);
+              setBwHistory((prev) => {
+                const next = [
+                  ...prev.slice(-39),
+                  {
+                    ts: msg.timestamp || Date.now() / 1000,
+                    bpsIn: msg.bandwidth.bps_in || 0,
+                    bpsOut: msg.bandwidth.bps_out || 0,
+                  },
+                ];
+                return next;
+              });
+            }
+            if (typeof msg.lan_skipped_count === 'number') {
+              setStatus((prev) =>
+                prev ? { ...prev, lan_skipped_count: msg.lan_skipped_count } : prev,
+              );
+            }
+          } else if (msg.type === 'traceroute_update' && msg.trace) {
+            setActiveTrace(msg.trace);
+          } else if (msg.type === 'home_updated' && msg.home) {
+            setHome(msg.home);
+            setStatus((prev) => (prev ? { ...prev, home: msg.home } : prev));
+          } else if (msg.type === 'recording_updated') {
+            setStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    recording_session_id: msg.recording_session_id ?? null,
+                    recording_started_at: msg.recording_started_at ?? null,
+                  }
+                : prev,
+            );
+            fetchSessions();
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        setConnected(false);
+        if (!disposed) {
+          const delay = Math.min(5000, 600 * Math.pow(1.6, attempt));
+          attempt += 1;
+          reconnectTimer.current = window.setTimeout(connect, delay);
+        }
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    };
+
+    connect();
+    fetchCables();
+    fetchGroundStations();
+    fetchSessions();
+
+    const pingId = window.setInterval(() => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send('ping');
+      }
+    }, 20000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(pingId);
+      if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
+      if (wsRef.current) wsRef.current.close();
+    };
+  }, [fetchCables, fetchGroundStations, fetchSessions]);
+
+  // Replay playback timer
+  useEffect(() => {
+    if (!replaySession || !replayPlaying || replayFrames.length === 0) return;
+    const ms = Math.max(120, Math.round(1000 / replaySpeed));
+    const timer = window.setInterval(() => {
+      setReplayIndex((idx) => {
+        if (idx >= replayFrames.length - 1) {
+          setReplayPlaying(false);
+          return idx;
+        }
+        return idx + 1;
+      });
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [replaySession, replayPlaying, replaySpeed, replayFrames.length]);
+
+  const isReplayMode = replaySession !== null;
+
+  const displayedHome = useMemo<HomeLocation>(() => {
+    if (replaySession) {
+      return {
+        ...home,
+        city: replaySession.home_city,
+        lat: replaySession.home_lat,
+        lng: replaySession.home_lng,
+      };
+    }
+    return home;
+  }, [replaySession, home]);
+
+  const displayedFlows = useMemo<ConnectionFlow[]>(() => {
+    if (replaySession) {
+      const frame = replayFrames[replayIndex];
+      return frame ? frame.flows : [];
+    }
+    return Array.from(flowsMap.values());
+  }, [replaySession, replayFrames, replayIndex, flowsMap]);
+
+  // Actions
+  const triggerTraceroute = useCallback(async (flow: ConnectionFlow) => {
+    setActiveTrace({
+      id: 'pending',
+      target_ip: flow.remote_ip,
+      target_domain: flow.domain,
+      app_name: flow.app_name,
+      flow_id: flow.flow_id,
+      started_at: Date.now() / 1000,
+      completed_at: null,
+      status: 'running',
+      engine: 'starting',
+      hops: [],
+      error: '',
+    });
+    await fetch('/api/traceroute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target_ip: flow.remote_ip,
+        target_domain: flow.domain,
+        app_name: flow.app_name,
+        flow_id: flow.flow_id,
+      }),
+    });
+  }, []);
+
+  const clearTrace = useCallback(() => {
+    setActiveTrace(null);
+  }, []);
+
+  const toggleDemoMode = useCallback(async (enabled: boolean) => {
+    setActiveTrace(null);
+    const res = await fetch('/api/demo/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.status) setStatus(data.status);
+    }
+  }, []);
+
+  const startRecording = useCallback(
+    async (name = '') => {
+      const res = await fetch('/api/sessions/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      if (res.ok) {
+        await fetchSessions();
+      }
+    },
+    [fetchSessions],
+  );
+
+  const stopRecording = useCallback(async () => {
+    const res = await fetch('/api/sessions/stop', { method: 'POST' });
+    if (res.ok) {
+      await fetchSessions();
+    }
+  }, [fetchSessions]);
+
+  const loadReplaySession = useCallback(async (sessionId: string) => {
+    const res = await fetch(`/api/sessions/${sessionId}/timeline`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.session && Array.isArray(data.frames)) {
+      setReplaySession(data.session);
+      setReplayFrames(data.frames);
+      setReplayIndex(0);
+      setReplayPlaying(true);
+      setActiveTrace(null);
+    }
+  }, []);
+
+  const exitReplayMode = useCallback(() => {
+    setReplayPlaying(false);
+    setReplaySession(null);
+    setReplayFrames([]);
+    setReplayIndex(0);
+  }, []);
+
+  const deleteSession = useCallback(
+    async (sessionId: string) => {
+      if (replaySession?.id === sessionId) {
+        exitReplayMode();
+      }
+      await fetch(`/api/sessions/${sessionId}`, { method: 'DELETE' });
+      await fetchSessions();
+    },
+    [replaySession, exitReplayMode, fetchSessions],
+  );
+
+  const updateHomeLocation = useCallback(
+    async (payload: {
+      city: string;
+      country: string;
+      country_code: string;
+      lat: number;
+      lng: number;
+      auto_detect: boolean;
+      detected_method?: string;
+    }) => {
+      const res = await fetch('/api/settings/home', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        setHome(updated);
+      }
+    },
+    [],
+  );
+
+  const autoDetectHome = useCallback(async (): Promise<HomeLocation | null> => {
+    try {
+      const res = await fetch('/api/settings/home/detect', { method: 'POST' });
+      if (res.ok) {
+        const updated: HomeLocation = await res.json();
+        setHome(updated);
+        return updated;
+      }
+    } catch {
+      // ignore network failure
+    }
+    return null;
+  }, []);
+
+  const setHomeByCoordinates = useCallback(
+    async (lat: number, lng: number): Promise<HomeLocation | null> => {
+      try {
+        const revRes = await fetch(
+          `/api/geocode/reverse?lat=${encodeURIComponent(lat.toFixed(4))}&lng=${encodeURIComponent(lng.toFixed(4))}`,
+        );
+        const geo = revRes.ok
+          ? await revRes.json()
+          : {
+              city: `Custom (${lat.toFixed(2)}°, ${lng.toFixed(2)}°)`,
+              country: 'Selected Point',
+              country_code: 'XX',
+            };
+        const res = await fetch('/api/settings/home', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            city: geo.city || 'Selected Location',
+            country: geo.country || 'Unknown',
+            country_code: geo.country_code || 'XX',
+            lat: Number(lat.toFixed(4)),
+            lng: Number(lng.toFixed(4)),
+            auto_detect: false,
+            detected_method: 'map_pick',
+          }),
+        });
+        if (res.ok) {
+          const updated: HomeLocation = await res.json();
+          setHome(updated);
+          return updated;
+        }
+      } catch {
+        // ignore
+      }
+      return null;
+    },
+    [],
+  );
+
+  return {
+    connected,
+    status,
+    home: displayedHome,
+    flows: displayedFlows,
+    privacy,
+    bandwidth,
+    bwHistory,
+    activeTrace,
+    cables,
+    groundStations,
+    sessions,
+    isReplayMode,
+    replaySession,
+    replayFrames,
+    replayIndex,
+    replayPlaying,
+    replaySpeed,
+    setReplayIndex,
+    setReplayPlaying,
+    setReplaySpeed,
+    triggerTraceroute,
+    clearTrace,
+    toggleDemoMode,
+    startRecording,
+    stopRecording,
+    loadReplaySession,
+    exitReplayMode,
+    deleteSession,
+    updateHomeLocation,
+    autoDetectHome,
+    setHomeByCoordinates,
+    refreshSessions: fetchSessions,
+  };
+}

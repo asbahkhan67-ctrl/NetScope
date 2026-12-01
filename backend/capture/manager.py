@@ -1,0 +1,1051 @@
+"""
+NetScope Capture & Flow Orchestrator.
+Unifies psutil socket polling, Scapy DNS/TLS-SNI sniffing, OS DNS cache fallback,
+offline GeoIP/ASN lookup, Disconnect.me classification, and live delta streaming.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import re
+import socket
+import time
+from typing import Any, Awaitable, Callable, Optional
+
+from backend.capture.dns_fallback import DnsFallbackResolver
+from backend.capture.psutil_poller import (
+    PsutilPoller,
+    RawSocketSample,
+    classify_app_category,
+    infer_app_protocol,
+    infer_connection_role,
+)
+from backend.capture.scapy_sniffer import ScapySniffer
+from backend.capture.traceroute import TracerouteRunner, _extract_ip
+from backend.config import (
+    CABLES_DIR,
+    get_platform_name,
+    is_admin_user,
+    is_pcap_driver_present,
+    load_settings,
+    save_settings,
+)
+from backend.enrichment.anycast import (
+    detect_anycast_provider,
+    parse_hostname_location,
+    pop_info,
+    probe_cloudflare_edge,
+    resolve_intelligent_location,
+)
+from backend.enrichment.cable_router import SubmarineCableRouter
+from backend.enrichment.classifier import TrafficClassifier
+from backend.enrichment.ground_stations import GroundStationRegistry
+from backend.enrichment.geoip import (
+    GeoIPEnricher,
+    detect_home_location,
+    haversine_km,
+    is_local_ipv6_lan,
+    is_local_or_private,
+)
+from backend.enrichment.privacy_score import compute_privacy_report
+from backend.enrichment.satellites import SatelliteTracker
+from backend.models import (
+    ConnectionFlow,
+    EngineStatus,
+    HomeLocation,
+    PrivacyReport,
+    TracerouteHop,
+    TracerouteResult,
+)
+from backend.storage.demo_data import DemoTrafficSimulator
+
+DeltaCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class CaptureManager:
+    """Central live telemetry manager feeding WebSockets and SQLite recording."""
+
+    def __init__(self) -> None:
+        self.settings = load_settings()
+        self.home = HomeLocation(**self.settings["home"])
+        self.geoip = GeoIPEnricher()
+        self.classifier = TrafficClassifier()
+        self.cable_router = SubmarineCableRouter()
+        self.ground_stations = GroundStationRegistry()
+        self.satellite_tracker = SatelliteTracker()
+        self.poller = PsutilPoller()
+        self.sniffer = ScapySniffer()
+        self.dns_fallback = DnsFallbackResolver()
+        self.traceroute_runner: Optional[TracerouteRunner] = None
+        self.demo_simulator = DemoTrafficSimulator()
+
+        self.flows: dict[str, ConnectionFlow] = {}
+        self.active_traces: dict[str, TracerouteResult] = {}
+        self.lan_skipped_count: int = 0
+        self.demo_mode: bool = False
+
+        # Live RTT cache: ip -> (rtt_ms or None, timestamp)
+        self._rtt_cache: dict[str, tuple[Optional[float], float]] = {}
+        self._rtt_pending: set[str] = set()
+        # Universal penultimate-hop geo verification cache: subnet_key -> (geo_dict or None, timestamp)
+        self._hop_geo_cache: dict[str, tuple[Optional[dict[str, Any]], float]] = {}
+        self._hop_geo_pending: set[str] = set()
+        self._platform = get_platform_name()
+        self._last_net_check_ts: float = 0.0
+        # Real physical machine coordinates (so RTT physics stays accurate if user pins a nearby city
+        # like Mianwali, while never warping servers if user simulates a distant origin like New York!)
+        self._physical_coords: Optional[tuple[float, float]] = (
+            (self.home.lat, self.home.lng) if self.home.auto_detect else None
+        )
+        if self._physical_coords is None and self.home.cf_colo:
+            cf_p = pop_info(self.home.cf_colo)
+            if cf_p:
+                self._physical_coords = (cf_p[3], cf_p[4])
+
+        # Previous byte stats per flow for delta bps calculation
+        self._prev_bytes: dict[str, tuple[int, int, float]] = {}
+
+        # Recording state (managed together with SQLiteDatabase)
+        self.recording_session_id: Optional[str] = None
+        self.recording_started_at: Optional[float] = None
+        self._on_record_snapshot: Optional[Callable[[str, list[ConnectionFlow]], Awaitable[None]]] = None
+
+        # Cached TeleGeography cables
+        self._cables_geojson: Optional[dict[str, Any]] = None
+        self._landing_points_geojson: Optional[dict[str, Any]] = None
+        self.cable_count: int = 0
+        self._load_cables()
+
+        # Subscribers (WebSocket broadcast hooks)
+        self._subscribers: set[DeltaCallback] = set()
+        self._poll_task: Optional[asyncio.Task] = None
+        self._running = False
+
+    def _load_cables(self) -> None:
+        cables_path = CABLES_DIR / "cables.geojson"
+        lp_path = CABLES_DIR / "landing_points.geojson"
+        meta_path = CABLES_DIR / "cables_meta.json"
+
+        meta_by_id: dict[str, dict[str, Any]] = {}
+        if meta_path.exists():
+            try:
+                raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw_meta, list):
+                    for item in raw_meta:
+                        if isinstance(item, dict) and item.get("id"):
+                            meta_by_id[str(item["id"])] = item
+            except Exception:
+                pass
+
+        if cables_path.exists():
+            try:
+                geo = json.loads(cables_path.read_text(encoding="utf-8"))
+                features = geo.get("features", [])
+                for feat in features:
+                    props = feat.setdefault("properties", {})
+                    cid = str(props.get("id") or "")
+                    if cid in meta_by_id:
+                        props.setdefault("name", meta_by_id[cid].get("name", cid))
+                self._cables_geojson = geo
+                self.cable_count = len(features)
+            except Exception:
+                self._cables_geojson = None
+
+        if lp_path.exists():
+            try:
+                self._landing_points_geojson = json.loads(lp_path.read_text(encoding="utf-8"))
+            except Exception:
+                self._landing_points_geojson = None
+
+    def get_cables_payload(self) -> dict[str, Any]:
+        return {
+            "cables": self._cables_geojson or {"type": "FeatureCollection", "features": []},
+            "landing_points": self._landing_points_geojson or {"type": "FeatureCollection", "features": []},
+            "cable_count": self.cable_count,
+        }
+
+    def subscribe(self, cb: DeltaCallback) -> None:
+        self._subscribers.add(cb)
+
+    def unsubscribe(self, cb: DeltaCallback) -> None:
+        self._subscribers.discard(cb)
+
+    def set_recorder_hook(
+        self, hook: Optional[Callable[[str, list[ConnectionFlow]], Awaitable[None]]]
+    ) -> None:
+        self._on_record_snapshot = hook
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        if not self._subscribers:
+            return
+        coros = [cb(message) for cb in list(self._subscribers)]
+        await asyncio.gather(*coros, return_exceptions=True)
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+
+        # Start Scapy passive sniffer if driver available (gracefully falls back if not)
+        if is_pcap_driver_present():
+            self.sniffer.start()
+        self.traceroute_runner = TracerouteRunner(
+            geoip=self.geoip, scapy_active=self.sniffer.active
+        )
+
+        # Auto-detect home city & live Cloudflare BGP PoP in background (privacy-safe)
+        asyncio.create_task(self._refresh_home_location(force=False))
+        # Refresh live CelesTrak orbital satellite catalog if stale (> 6h)
+        asyncio.create_task(self.satellite_tracker.refresh_from_celestrak(force=False))
+
+        # Start 500ms capture loop
+        self._poll_task = asyncio.create_task(self._poll_loop())
+
+    async def _refresh_home_location(self, force: bool = False) -> HomeLocation:
+        if self.home.auto_detect or force:
+            detected = await detect_home_location(self.home, self.geoip, force=force)
+            self._physical_coords = (detected.lat, detected.lng)
+            changed = (
+                detected.lat != self.home.lat
+                or detected.lng != self.home.lng
+                or detected.city != self.home.city
+                or detected.cf_colo != self.home.cf_colo
+                or detected.isp != self.home.isp
+                or detected.auto_detect != self.home.auto_detect
+            )
+            if changed:
+                self.home = detected
+                self.settings["home"] = self.home.model_dump()
+                save_settings(self.settings)
+                self._recompute_flow_locations()
+                await self.broadcast({"type": "home_updated", "home": self.home.model_dump()})
+                await self.broadcast(self.get_initial_snapshot())
+            return self.home
+
+        # Even when user picked a custom location, discover live Cloudflare PoP once for accurate Anycast telemetry
+        if not self.home.cf_colo:
+            cf = await probe_cloudflare_edge()
+            if cf.get("colo"):
+                cf_p = pop_info(cf["colo"])
+                if cf_p and self._physical_coords is None:
+                    self._physical_coords = (cf_p[3], cf_p[4])
+                self.home = self.home.model_copy(
+                    update={
+                        "cf_colo": cf["colo"].upper(),
+                        "public_ip": self.home.public_ip or cf.get("ip", ""),
+                    }
+                )
+                self.settings["home"] = self.home.model_dump()
+                save_settings(self.settings)
+                self._recompute_flow_locations()
+                await self.broadcast({"type": "home_updated", "home": self.home.model_dump()})
+        return self.home
+
+    async def auto_detect_home(self) -> HomeLocation:
+        """User-triggered real-time internet location auto-detection."""
+        return await self._refresh_home_location(force=True)
+
+    def _recompute_flow_locations(self) -> None:
+        """Re-apply intelligent Anycast/rDNS/RTT geolocation and distances after an origin change."""
+        for flow in self.flows.values():
+            if not self.demo_mode:
+                raw_geo = self.geoip.lookup(flow.remote_ip)
+                rdns_host = flow.cname_chain[0] if flow.cname_chain else flow.domain
+                rtt_entry = self._rtt_cache.get(flow.remote_ip)
+                rtt_val = rtt_entry[0] if rtt_entry else flow.rtt_ms
+                claimed_fiber_rtt = self._claimed_fiber_rtt(raw_geo)
+                hop_entry = self._hop_geo_cache.get(self._subnet_key(flow.remote_ip))
+                verified_hop = hop_entry[0] if hop_entry else None
+                geo = resolve_intelligent_location(
+                    ip_str=flow.remote_ip,
+                    raw_geo=raw_geo,
+                    home=self.home,
+                    domain=flow.domain,
+                    rdns_host=rdns_host,
+                    rtt_ms=rtt_val,
+                    live_cf_colo=self.home.cf_colo,
+                    physical_coords=self._physical_coords,
+                    claimed_fiber_rtt_ms=claimed_fiber_rtt,
+                    verified_hop_geo=verified_hop,
+                )
+                if geo.get("lat") is not None and geo.get("lng") is not None:
+                    flow.lat = float(geo["lat"])
+                    flow.lng = float(geo["lng"])
+                    flow.city = str(geo.get("city") or flow.city)
+                    flow.country = str(geo.get("country") or flow.country)
+                    flow.country_code = str(geo.get("country_code") or flow.country_code)
+                    flow.rtt_ms = rtt_val
+                    flow.is_anycast = bool(geo.get("is_anycast", False))
+                    flow.geo_corrected = bool(geo.get("geo_corrected", False))
+                    flow.geo_note = str(geo.get("geo_note") or "")
+                    flow.geo_confidence = str(geo.get("geo_confidence") or "geoip")  # type: ignore[assignment]
+                    flow.raw_geo_location = str(geo.get("raw_geo_location") or "")
+                    flow.transport_medium = str(geo.get("transport_medium") or "subsea_fiber")
+            flow.distance_km = haversine_km(self.home.lat, self.home.lng, flow.lat, flow.lng)
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._poll_task:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+        self.sniffer.stop()
+        self.geoip.close()
+
+    def update_home_location(self, new_home: HomeLocation) -> HomeLocation:
+        # Preserve live Cloudflare edge / public IP metadata if not overwritten
+        merged = new_home.model_copy(
+            update={
+                "cf_colo": new_home.cf_colo or self.home.cf_colo,
+                "public_ip": new_home.public_ip or self.home.public_ip,
+                "isp": new_home.isp or self.home.isp,
+                "asn": new_home.asn or self.home.asn,
+                "is_satellite_isp": new_home.is_satellite_isp or self.home.is_satellite_isp,
+            }
+        )
+        self.home = merged
+        self.settings["home"] = merged.model_dump()
+        save_settings(self.settings)
+        self._recompute_flow_locations()
+        return self.home
+
+    def set_demo_mode(self, enabled: bool) -> bool:
+        self.demo_mode = enabled
+        self.flows.clear()
+        self._prev_bytes.clear()
+        if enabled:
+            self.demo_simulator.reset()
+        return self.demo_mode
+
+    def get_status(self) -> EngineStatus:
+        mode = "demo" if self.demo_mode else ("full_pcap" if self.sniffer.active else "standard")
+        cf_city = ""
+        if self.home.cf_colo:
+            info = pop_info(self.home.cf_colo)
+            if info:
+                cf_city = f"{info[0]}, {info[1]}"
+        return EngineStatus(
+            platform=get_platform_name(),
+            capture_mode=mode,
+            pcap_driver_present=is_pcap_driver_present(),
+            scapy_active=self.sniffer.active,
+            is_admin=is_admin_user(),
+            geoip_city_loaded=self.geoip.city_loaded,
+            geoip_asn_loaded=self.geoip.asn_loaded,
+            trackers_loaded=self.classifier.loaded_from_file,
+            tracker_domain_count=self.classifier.domain_count,
+            cables_loaded=self._cables_geojson is not None,
+            cable_count=self.cable_count,
+            satellites_loaded=self.satellite_tracker.ready,
+            satellite_count=len(self.satellite_tracker.elements),
+            cf_edge_colo=self.home.cf_colo,
+            cf_edge_city=cf_city,
+            home=self.home,
+            recording_session_id=self.recording_session_id,
+            recording_started_at=self.recording_started_at,
+            demo_mode=self.demo_mode,
+            lan_skipped_count=self.lan_skipped_count,
+        )
+
+    def get_privacy_report(self) -> PrivacyReport:
+        return compute_privacy_report(self.flows.values())
+
+    def get_initial_snapshot(self) -> dict[str, Any]:
+        return {
+            "type": "init_state",
+            "status": self.get_status().model_dump(),
+            "flows": [f.model_dump() for f in self.flows.values()],
+            "privacy": self.get_privacy_report().model_dump(),
+            "bandwidth": {
+                "bps_in": round(self.poller.last_system_bps_in, 1),
+                "bps_out": round(self.poller.last_system_bps_out, 1),
+            },
+        }
+
+    async def start_traceroute(
+        self, target_ip: str, target_domain: str = "", app_name: str = "", flow_id: str = ""
+    ) -> TracerouteResult:
+        if self.demo_mode:
+            result = await self.demo_simulator.run_demo_traceroute(
+                target_ip=target_ip,
+                target_domain=target_domain,
+                app_name=app_name,
+                flow_id=flow_id,
+                home=self.home,
+                on_update=self._on_traceroute_update,
+            )
+            self.active_traces[result.id] = result
+            return result
+
+        assert self.traceroute_runner is not None
+        result = await self.traceroute_runner.run(
+            target_ip=target_ip,
+            home=self.home,
+            on_update=self._on_traceroute_update,
+            target_domain=target_domain,
+            app_name=app_name,
+            flow_id=flow_id,
+            physical_coords=self._physical_coords,
+        )
+        self.active_traces[result.id] = result
+        return result
+
+    async def _on_traceroute_update(
+        self, result: TracerouteResult, hop: Optional[TracerouteHop]
+    ) -> None:
+        self.active_traces[result.id] = result
+        # Feed measured final-hop RTT back into our live RTT cache for real-time physics validation!
+        if hop and hop.ip == result.target_ip and hop.rtt_ms is not None and hop.rtt_ms > 0:
+            self._rtt_cache[hop.ip] = (hop.rtt_ms, time.time())
+        await self.broadcast(
+            {
+                "type": "traceroute_update",
+                "trace": result.model_dump(),
+                "latest_hop": hop.model_dump() if hop else None,
+            }
+        )
+
+    @staticmethod
+    def _subnet_key(ip: str) -> str:
+        try:
+            obj = ipaddress.ip_address(ip.split("%")[0].strip())
+            if obj.version == 4:
+                return str(ipaddress.ip_network(f"{obj}/24", strict=False))
+            return str(ipaddress.ip_network(f"{obj}/48", strict=False))
+        except ValueError:
+            return ip
+
+    def _claimed_fiber_rtt(self, raw_geo: dict[str, Any]) -> Optional[float]:
+        """Compute the real subsea optical fiber RTT floor to DB-IP's claimed destination."""
+        lat = raw_geo.get("lat")
+        lng = raw_geo.get("lng")
+        if lat is None or lng is None:
+            return None
+        try:
+            route = self.cable_router.compute_route(
+                round(self.home.lat, 2),
+                round(self.home.lng, 2),
+                self.home.country or "",
+                round(float(lat), 2),
+                round(float(lng), 2),
+                str(raw_geo.get("country") or ""),
+            )
+            return float(route.get("min_fiber_rtt_ms") or 0.0) or None
+        except Exception:
+            return None
+
+    async def _icmp_ping_rtt(self, ip: str) -> Optional[float]:
+        """Non-blocking single-packet OS ICMP ping RTT probe (works for UDP & non-443 game servers without Npcap!)."""
+        try:
+            if self._platform == "windows":
+                cmd = ["ping", "-n", "1", "-w", "1100", ip]
+                kwargs: dict[str, Any] = {
+                    "creationflags": getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                }
+            else:
+                is_v6 = ":" in ip
+                cmd = ["ping6" if is_v6 else "ping", "-c", "1", "-W", "1", ip]
+                kwargs = {}
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                **kwargs,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            text = stdout.decode("utf-8", errors="ignore")
+            m = re.search(r"time[=<]\s*(\d+(?:\.\d+)?)\s*ms", text, re.IGNORECASE)
+            if m:
+                return round(float(m.group(1)), 1)
+            if re.search(r"time<1ms", text, re.IGNORECASE):
+                return 0.8
+        except Exception:
+            pass
+        return None
+
+    def _schedule_rtt_probe(
+        self, ip: str, port: int, proto: str, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """
+        Universal Dual-Probe RTT Engine for EVERY application:
+          1. Fast TCP handshake RTT for TCP & QUIC UDP/443 connections
+          2. Automatic non-blocking ICMP ping fallback for UDP game/voice ports or refusing TCP servers!
+        """
+        if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+            return
+        now = time.time()
+        cached = self._rtt_cache.get(ip)
+        if cached and (now - cached[1]) < 600.0:
+            return
+        if ip in self._rtt_pending or len(self._rtt_pending) >= 10:
+            return
+        self._rtt_pending.add(ip)
+
+        tcp_port = port if proto == "TCP" else (443 if (proto == "UDP" and port == 443) else 0)
+
+        async def _probe() -> None:
+            measured: Optional[float] = None
+            try:
+                if tcp_port > 0:
+                    try:
+                        t0 = time.perf_counter()
+                        _, writer = await asyncio.wait_for(
+                            asyncio.open_connection(ip, tcp_port), timeout=1.25
+                        )
+                        measured = round((time.perf_counter() - t0) * 1000.0, 1)
+                        try:
+                            writer.close()
+                            await writer.wait_closed()
+                        except Exception:
+                            pass
+                    except Exception:
+                        measured = None
+
+                # Universal ICMP ping fallback (catches UDP game servers, custom game TCP ports, voice servers!)
+                if measured is None:
+                    measured = await self._icmp_ping_rtt(ip)
+
+                self._rtt_cache[ip] = (measured, time.time())
+            except Exception:
+                self._rtt_cache[ip] = (None, time.time())
+            finally:
+                self._rtt_pending.discard(ip)
+
+        loop.create_task(_probe())
+
+    def _schedule_hop_geo_probe(
+        self,
+        ip: str,
+        target_rtt_ms: float,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """
+        Universal Real-Time Penultimate-Hop Localization:
+        When ANY app's server has a measured RTT violating the real subsea fiber floor of DB-IP's
+        claimed location, run one lightweight background mini-traceroute (cached per /24 or /48 subnet)
+        to discover the real transit router city right before that server!
+        """
+        if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+            return
+        sub = self._subnet_key(ip)
+        now = time.time()
+        cached = self._hop_geo_cache.get(sub)
+        if cached and (now - cached[1]) < 1800.0:
+            return
+        if sub in self._hop_geo_pending or len(self._hop_geo_pending) >= 2:
+            return
+        self._hop_geo_pending.add(sub)
+
+        async def _mini_trace() -> None:
+            discovered: Optional[dict[str, Any]] = None
+            try:
+                if self._platform == "windows":
+                    cmd = ["tracert", "-d", "-w", "450", "-h", "14", ip]
+                    kwargs: dict[str, Any] = {
+                        "creationflags": getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    }
+                else:
+                    cmd = ["traceroute", "-n", "-w", "1", "-q", "1", "-m", "14", ip]
+                    kwargs = {}
+
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    **kwargs,
+                )
+                try:
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    stdout = b""
+
+                hop_ips: list[str] = []
+                for line in stdout.decode("utf-8", errors="ignore").splitlines():
+                    m = re.match(r"^\s*\d{1,2}\s+(.*)$", line)
+                    if not m:
+                        continue
+                    hip = _extract_ip(m.group(1))
+                    if hip and not is_local_or_private(hip) and not is_local_ipv6_lan(hip):
+                        hop_ips.append(hip)
+
+                # Walk backward from penultimate router hop toward home looking for ground-truth city!
+                max_phys_km = max(650.0, target_rtt_ms * 78.0)
+                for hip in reversed(hop_ips):
+                    if hip == ip:
+                        continue
+                    # 1. Check rDNS IATA / cloud-region code on this transit router
+                    try:
+                        ptr = await asyncio.wait_for(
+                            loop.run_in_executor(None, lambda h=hip: socket.gethostbyaddr(h)[0]),
+                            timeout=1.2,
+                        )
+                    except Exception:
+                        ptr = ""
+
+                    if ptr:
+                        parsed = parse_hostname_location(ptr)
+                        if parsed:
+                            code, city, country, cc, lat, lng = parsed
+                            if haversine_km(self.home.lat, self.home.lng, lat, lng) <= max_phys_km:
+                                discovered = {
+                                    "city": city,
+                                    "country": country,
+                                    "country_code": cc,
+                                    "lat": lat,
+                                    "lng": lng,
+                                    "source": f"transit router {code} ({hip})",
+                                }
+                                break
+
+                    # 2. Check non-Anycast DB-IP city of this transit router if physically consistent with RTT
+                    hgeo = self.geoip.lookup(hip)
+                    hlat, hlng = hgeo.get("lat"), hgeo.get("lng")
+                    if hlat is not None and hlng is not None:
+                        prov = detect_anycast_provider(
+                            hip, asn=int(hgeo.get("asn") or 0), org_name=str(hgeo.get("org") or "")
+                        )
+                        hdist = haversine_km(self.home.lat, self.home.lng, float(hlat), float(hlng))
+                        # Skip home country local ISP hops if RTT indicates international traffic (> 38ms)
+                        if (
+                            not prov
+                            and hdist <= max_phys_km
+                            and (target_rtt_ms < 38.0 or hgeo.get("country_code") != self.home.country_code)
+                        ):
+                            discovered = {
+                                "city": hgeo.get("city") or "Regional Hub",
+                                "country": hgeo.get("country") or "Unknown",
+                                "country_code": hgeo.get("country_code") or "XX",
+                                "lat": float(hlat),
+                                "lng": float(hlng),
+                                "source": f"transit router {hip}",
+                            }
+                            break
+            except Exception:
+                discovered = None
+            finally:
+                self._hop_geo_cache[sub] = (discovered, time.time())
+                self._hop_geo_pending.discard(sub)
+
+        loop.create_task(_mini_trace())
+
+    async def _check_network_change(self) -> None:
+        """If auto-detect is enabled, detect VPN/Wi-Fi/ISP switches and refresh home + Cloudflare PoP."""
+        if not self.home.auto_detect:
+            return
+        cf = await probe_cloudflare_edge()
+        new_ip = cf.get("ip", "")
+        new_colo = cf.get("colo", "").upper()
+        if (new_ip and self.home.public_ip and new_ip != self.home.public_ip) or (
+            new_colo and self.home.cf_colo and new_colo != self.home.cf_colo
+        ):
+            await self._refresh_home_location(force=True)
+
+    async def _poll_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        interval_sec = max(0.35, float(self.settings.get("poll_interval_ms", 500)) / 1000.0)
+        expiry_sec = float(self.settings.get("flow_expiry_seconds", 45))
+        tick_counter = 0
+
+        while self._running:
+            t_start = time.perf_counter()
+            try:
+                now = time.time()
+                # Check for public IP / VPN / Wi-Fi changes every ~60s when auto-detect is active
+                if self.home.auto_detect and (now - self._last_net_check_ts) >= 60.0:
+                    self._last_net_check_ts = now
+                    asyncio.create_task(self._check_network_change())
+
+                if self.demo_mode:
+                    added, updated, expired, bps_in, bps_out = self._tick_demo(now)
+                else:
+                    added, updated, expired, bps_in, bps_out = await self._tick_live(
+                        now, expiry_sec, loop, tick_counter
+                    )
+
+                tick_counter += 1
+
+                # Record active flows to SQLite every 2 ticks (~1s) when recording
+                if (
+                    self.recording_session_id
+                    and self._on_record_snapshot
+                    and tick_counter % 2 == 0
+                    and self.flows
+                ):
+                    await self._on_record_snapshot(
+                        self.recording_session_id, list(self.flows.values())
+                    )
+
+                # Push delta + periodic privacy refresh (every 4 ticks / ~2s)
+                payload: dict[str, Any] = {
+                    "type": "flow_delta",
+                    "timestamp": now,
+                    "added": [f.model_dump() for f in added],
+                    "updated": [f.model_dump() for f in updated],
+                    "expired": expired,
+                    "bandwidth": {
+                        "bps_in": round(bps_in, 1),
+                        "bps_out": round(bps_out, 1),
+                    },
+                    "lan_skipped_count": self.lan_skipped_count,
+                }
+                if tick_counter % 4 == 0 or added or expired:
+                    payload["privacy"] = self.get_privacy_report().model_dump()
+
+                await self.broadcast(payload)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+            elapsed = time.perf_counter() - t_start
+            await asyncio.sleep(max(0.05, interval_sec - elapsed))
+
+    def _tick_demo(
+        self, now: float
+    ) -> tuple[list[ConnectionFlow], list[ConnectionFlow], list[str], float, float]:
+        demo_flows, bps_in, bps_out = self.demo_simulator.step(now, self.home)
+        added: list[ConnectionFlow] = []
+        updated: list[ConnectionFlow] = []
+        seen: set[str] = set()
+
+        for df in demo_flows:
+            seen.add(df.flow_id)
+            if df.flow_id not in self.flows:
+                self.flows[df.flow_id] = df
+                added.append(df)
+            else:
+                self.flows[df.flow_id] = df
+                updated.append(df)
+
+        expired = [fid for fid in list(self.flows.keys()) if fid not in seen]
+        for fid in expired:
+            self.flows.pop(fid, None)
+
+        self.lan_skipped_count = 7
+        return added, updated, expired, bps_in, bps_out
+
+    async def _tick_live(
+        self,
+        now: float,
+        expiry_sec: float,
+        loop: asyncio.AbstractEventLoop,
+        tick_counter: int,
+    ) -> tuple[list[ConnectionFlow], list[ConnectionFlow], list[str], float, float]:
+        # Harvest Windows DNS client cache periodically (off the event loop)
+        if tick_counter % 8 == 0:
+            await loop.run_in_executor(None, self.dns_fallback.harvest_windows_dns_cache)
+
+        raw_samples = await loop.run_in_executor(None, self.poller.poll)
+        # When Scapy/Npcap is active, also surface unconnected UDP flows (online games like LoL, Valorant, CS2, Fortnite!)
+        if self.sniffer.active:
+            udp_peers = self.sniffer.get_active_udp_peers(max_age_sec=15.0)
+            if udp_peers:
+                udp_port_map = await loop.run_in_executor(None, self.poller.poll_udp_port_map)
+                existing_keys = {s.flow_id for s in raw_samples}
+                for lport, rip, rport in udp_peers:
+                    if is_local_or_private(rip) or is_local_ipv6_lan(rip):
+                        continue
+                    proc_info = udp_port_map.get(lport)
+                    if proc_info:
+                        pid, pname, app_name, exe_path = proc_info
+                    else:
+                        pid, pname, app_name, exe_path = 0, "udp-flow", "UDP Game / Media", ""
+                    fid = f"{app_name}|UDP|{rip}:{rport}"
+                    if fid in existing_keys:
+                        continue
+                    existing_keys.add(fid)
+                    app_cat = classify_app_category(app_name, pname, exe_path)
+                    app_proto, is_enc = infer_app_protocol(rport, "UDP")
+                    raw_samples.append(
+                        RawSocketSample(
+                            flow_id=fid,
+                            pid=pid,
+                            process_name=pname,
+                            app_name=app_name,
+                            app_category=app_cat,
+                            exe_path=exe_path,
+                            protocol="UDP",
+                            app_protocol=app_proto,
+                            is_encrypted=is_enc,
+                            local_ip="",
+                            local_port=lport,
+                            remote_ip=rip,
+                            remote_port=rport,
+                            status="ACTIVE",
+                        )
+                    )
+
+        sys_bps_in, sys_bps_out = self.poller.sample_system_bandwidth()
+
+        added: list[ConnectionFlow] = []
+        updated: list[ConnectionFlow] = []
+        active_ids: set[str] = set()
+        lan_count = 0
+
+        # Count established public flows so Standard Mode can smoothly distribute live host bandwidth
+        public_samples = []
+        for s in raw_samples:
+            if is_local_or_private(s.remote_ip) or is_local_ipv6_lan(s.remote_ip):
+                lan_count += 1
+                continue
+            public_samples.append(s)
+
+        self.lan_skipped_count = lan_count
+        active_public_n = max(1, len(public_samples))
+
+        for s in public_samples:
+            raw_geo = self.geoip.lookup(s.remote_ip)
+            if raw_geo.get("lat") is None or raw_geo.get("lng") is None:
+                continue  # Cannot render on globe without coordinates
+
+            active_ids.add(s.flow_id)
+
+            # Layer 7 Domain resolution priority: Scapy live DNS/SNI -> OS DNS cache -> Async PTR -> ASN org
+            domain = ""
+            cnames: list[str] = []
+            domain_source = "unknown"
+
+            scapy_rec = self.sniffer.lookup_domain(s.remote_ip)
+            if scapy_rec:
+                domain = scapy_rec.domain
+                cnames = scapy_rec.cname_chain
+                domain_source = scapy_rec.source  # "dns" or "tls_sni"
+            else:
+                fb_rec = self.dns_fallback.lookup(s.remote_ip)
+                if fb_rec:
+                    domain = fb_rec.domain
+                    cnames = fb_rec.cname_chain
+                    domain_source = fb_rec.source  # "os_cache" or "rdns"
+                else:
+                    self.dns_fallback.schedule_rdns(s.remote_ip, loop)
+
+            # Universal RTT measurement for EVERY app (TCP + UDP, all ports via TCP + ICMP ping fallback!)
+            rtt_entry = self._rtt_cache.get(s.remote_ip)
+            rtt_ms = rtt_entry[0] if rtt_entry else None
+            if rtt_entry is None:
+                self._schedule_rtt_probe(s.remote_ip, s.remote_port, s.protocol, loop)
+
+            claimed_fiber_rtt = self._claimed_fiber_rtt(raw_geo)
+            sub_key = self._subnet_key(s.remote_ip)
+            hop_entry = self._hop_geo_cache.get(sub_key)
+            verified_hop = hop_entry[0] if hop_entry else None
+
+            rdns_host = cnames[0] if cnames else domain
+            geo = resolve_intelligent_location(
+                ip_str=s.remote_ip,
+                raw_geo=raw_geo,
+                home=self.home,
+                domain=domain,
+                rdns_host=rdns_host,
+                rtt_ms=rtt_ms,
+                live_cf_colo=self.home.cf_colo,
+                physical_coords=self._physical_coords,
+                claimed_fiber_rtt_ms=claimed_fiber_rtt,
+                verified_hop_geo=verified_hop,
+            )
+
+            # If live RTT violated the real subsea fiber floor and we haven't traced this /24 yet,
+            # launch a lightweight background penultimate-hop check for ground-truth city verification!
+            if (
+                geo.get("geo_confidence") == "rtt_physics"
+                and hop_entry is None
+                and rtt_ms is not None
+                and rtt_ms > 5.0
+            ):
+                self._schedule_hop_geo_probe(s.remote_ip, rtt_ms, loop)
+            lat = geo.get("lat")
+            lng = geo.get("lng")
+            if lat is None or lng is None:
+                continue
+
+            asn = int(geo.get("asn") or 0)
+            org_name = str(geo.get("org") or "")
+
+            cls = self.classifier.classify(
+                domain=domain,
+                cname_chain=cnames,
+                asn=asn,
+                org_name=org_name,
+            )
+
+            # Byte / throughput telemetry
+            existing = self.flows.get(s.flow_id)
+            scapy_stats = self.sniffer.get_byte_stats(s.remote_ip, s.remote_port, s.protocol)
+            if scapy_stats is not None:
+                b_sent = scapy_stats.bytes_sent
+                b_recv = scapy_stats.bytes_recv
+                p_sent = scapy_stats.packets_sent
+                p_recv = scapy_stats.packets_recv
+                prev = self._prev_bytes.get(s.flow_id)
+                if prev and (now - prev[2]) > 0.05:
+                    dt = now - prev[2]
+                    bps_out = max(0.0, (b_sent - prev[0]) / dt)
+                    bps_in = max(0.0, (b_recv - prev[1]) / dt)
+                else:
+                    bps_out, bps_in = 0.0, 0.0
+                self._prev_bytes[s.flow_id] = (b_sent, b_recv, now)
+            else:
+                # Standard Mode: distribute live host interface throughput across active flows
+                share_in = sys_bps_in / active_public_n
+                share_out = sys_bps_out / active_public_n
+                dt_est = 0.5
+                b_sent = (existing.bytes_sent if existing else 0) + int(share_out * dt_est)
+                b_recv = (existing.bytes_recv if existing else 0) + int(share_in * dt_est)
+                p_sent = (existing.packets_sent if existing else 0) + (1 if share_out > 60 else 0)
+                p_recv = (existing.packets_recv if existing else 0) + (1 if share_in > 60 else 0)
+                bps_out = round(share_out, 1)
+                bps_in = round(share_in, 1)
+
+            dist_km = haversine_km(self.home.lat, self.home.lng, float(lat), float(lng))
+            new_city = str(geo.get("city") or "Unknown")
+            new_country = str(geo.get("country") or "Unknown")
+            new_cc = str(geo.get("country_code") or "XX")
+            is_anycast = bool(geo.get("is_anycast", False))
+            geo_corrected = bool(geo.get("geo_corrected", False))
+            geo_note = str(geo.get("geo_note") or "")
+            geo_confidence = str(geo.get("geo_confidence") or "geoip")
+            raw_geo_loc = str(geo.get("raw_geo_location") or "")
+            transport_medium = str(geo.get("transport_medium") or "subsea_fiber")
+            if transport_medium == "subsea_fiber" and dist_km < 650.0 and new_cc == self.home.country_code:
+                transport_medium = "terrestrial_fiber"
+            conn_role = infer_connection_role(
+                app_category=s.app_category,
+                traffic_category=cls.category,
+                protocol=s.protocol,
+                remote_port=s.remote_port,
+                app_protocol=s.app_protocol,
+                domain=domain,
+                app_name=s.app_name,
+            )
+
+            if existing is None:
+                flow = ConnectionFlow(
+                    flow_id=s.flow_id,
+                    app_name=s.app_name,
+                    app_category=s.app_category,  # type: ignore[arg-type]
+                    connection_role=conn_role,
+                    process_name=s.process_name,
+                    exe_path=s.exe_path,
+                    pid=s.pid,
+                    protocol=s.protocol,
+                    app_protocol=s.app_protocol,
+                    local_ip=s.local_ip,
+                    local_port=s.local_port,
+                    remote_ip=s.remote_ip,
+                    remote_port=s.remote_port,
+                    status=s.status,
+                    domain=domain,
+                    cname_chain=cnames,
+                    domain_source=domain_source,  # type: ignore[arg-type]
+                    category=cls.category,
+                    tracker_group=cls.tracker_group,
+                    tracker_owner=cls.tracker_owner,
+                    country=new_country,
+                    country_code=new_cc,
+                    city=new_city,
+                    lat=float(lat),
+                    lng=float(lng),
+                    distance_km=dist_km,
+                    asn=asn,
+                    org_name=org_name,
+                    bytes_sent=b_sent,
+                    bytes_recv=b_recv,
+                    bps_out=round(bps_out, 1),
+                    bps_in=round(bps_in, 1),
+                    packets_sent=p_sent,
+                    packets_recv=p_recv,
+                    first_seen=now,
+                    last_seen=now,
+                    is_active=True,
+                    is_encrypted=s.is_encrypted,
+                    rtt_ms=rtt_ms,
+                    is_anycast=is_anycast,
+                    geo_corrected=geo_corrected,
+                    geo_note=geo_note,
+                    geo_confidence=geo_confidence,  # type: ignore[arg-type]
+                    raw_geo_location=raw_geo_loc,
+                    transport_medium=transport_medium,
+                )
+                self.flows[s.flow_id] = flow
+                added.append(flow)
+            else:
+                geo_moved = (
+                    abs(existing.lat - float(lat)) > 0.05
+                    or abs(existing.lng - float(lng)) > 0.05
+                    or existing.city != new_city
+                    or existing.rtt_ms != rtt_ms
+                    or existing.geo_corrected != geo_corrected
+                    or existing.geo_confidence != geo_confidence
+                )
+                changed = (
+                    existing.status != s.status
+                    or not existing.is_active
+                    or geo_moved
+                    or (domain and existing.domain != domain)
+                    or existing.category != cls.category
+                    or abs(existing.bps_in - bps_in) > 250
+                    or abs(existing.bps_out - bps_out) > 250
+                    or (now - existing.last_seen) >= 2.0
+                )
+                existing.pid = s.pid
+                existing.app_category = s.app_category  # type: ignore[assignment]
+                existing.connection_role = conn_role
+                existing.status = s.status
+                if domain:
+                    existing.domain = domain
+                    existing.cname_chain = cnames
+                    existing.domain_source = domain_source  # type: ignore[arg-type]
+                existing.category = cls.category
+                existing.tracker_group = cls.tracker_group
+                existing.tracker_owner = cls.tracker_owner
+                existing.country = new_country
+                existing.country_code = new_cc
+                existing.city = new_city
+                existing.lat = float(lat)
+                existing.lng = float(lng)
+                existing.distance_km = dist_km
+                existing.asn = asn or existing.asn
+                existing.org_name = org_name or existing.org_name
+                existing.rtt_ms = rtt_ms
+                existing.is_anycast = is_anycast
+                existing.geo_corrected = geo_corrected
+                existing.geo_note = geo_note
+                existing.geo_confidence = geo_confidence  # type: ignore[assignment]
+                existing.raw_geo_location = raw_geo_loc
+                existing.transport_medium = transport_medium
+                existing.bytes_sent = b_sent
+                existing.bytes_recv = b_recv
+                existing.bps_out = round(bps_out, 1)
+                existing.bps_in = round(bps_in, 1)
+                existing.packets_sent = p_sent
+                existing.packets_recv = p_recv
+                existing.last_seen = now
+                existing.is_active = True
+                if changed:
+                    updated.append(existing)
+
+        # Transition closed flows to fading (is_active=False) and expire after grace window
+        expired: list[str] = []
+        for fid, flow in list(self.flows.items()):
+            if fid not in active_ids:
+                if flow.is_active:
+                    flow.is_active = False
+                    flow.status = "CLOSED"
+                    flow.bps_in = 0.0
+                    flow.bps_out = 0.0
+                    updated.append(flow)
+                elif (now - flow.last_seen) > expiry_sec:
+                    self.flows.pop(fid, None)
+                    self._prev_bytes.pop(fid, None)
+                    expired.append(fid)
+
+        return added, updated, expired, sys_bps_in, sys_bps_out

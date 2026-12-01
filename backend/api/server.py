@@ -1,0 +1,372 @@
+"""FastAPI Application: Live WebSocket Telemetry, Traceroute Streaming, Cables, Privacy & SQLite Replay."""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+# Ensure Windows serves ES module workers (.mjs) with valid JavaScript MIME type
+mimetypes.add_type("application/javascript", ".mjs")
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from backend.capture.manager import CaptureManager
+from backend.config import FRONTEND_DIST_DIR
+from backend.enrichment.geoip import geocode_search, reverse_geocode
+from backend.models import HomeLocation
+from backend.storage.database import NetScopeDatabase
+from backend.storage.demo_data import seed_demo_replay_session
+
+
+class TracerouteRequest(BaseModel):
+    target_ip: str
+    target_domain: str = ""
+    app_name: str = ""
+    flow_id: str = ""
+
+
+class StartSessionRequest(BaseModel):
+    name: str = ""
+
+
+class DemoToggleRequest(BaseModel):
+    enabled: bool
+
+
+class HomeUpdateRequest(BaseModel):
+    city: str
+    country: str = "Pakistan"
+    country_code: str = "PK"
+    lat: float
+    lng: float
+    auto_detect: bool = False
+    detected_method: str = "manual"
+
+
+class CableRouteTarget(BaseModel):
+    key: str
+    lat: float
+    lng: float
+    country: str = ""
+
+
+class CableRoutesRequest(BaseModel):
+    home_lat: float
+    home_lng: float
+    home_country: str = "Pakistan"
+    targets: list[CableRouteTarget]
+
+
+manager = CaptureManager()
+database = NetScopeDatabase()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await database.initialize()
+    await seed_demo_replay_session(database, manager.home)
+
+    async def _record_hook(session_id: str, flows):
+        try:
+            await database.append_snapshot(session_id, flows)
+        except Exception:
+            pass
+
+    manager.set_recorder_hook(_record_hook)
+    await manager.start()
+    try:
+        yield
+    finally:
+        if manager.recording_session_id:
+            await database.finish_session(manager.recording_session_id)
+            manager.recording_session_id = None
+        await manager.stop()
+        await database.close()
+
+
+app = FastAPI(
+    title="NetScope — See Your Internet",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/status")
+async def get_status():
+    return manager.get_status().model_dump()
+
+
+@app.get("/api/flows")
+async def get_flows():
+    return {
+        "flows": [f.model_dump() for f in manager.flows.values()],
+        "home": manager.home.model_dump(),
+        "count": len(manager.flows),
+    }
+
+
+@app.get("/api/privacy")
+async def get_privacy():
+    return manager.get_privacy_report().model_dump()
+
+
+@app.get("/api/cables")
+async def get_cables():
+    return JSONResponse(content=manager.get_cables_payload())
+
+
+@app.get("/api/ground-stations")
+async def get_ground_stations():
+    """Return physical ground stations (Submarine CLS, IXPs, and Satellite Teleports)."""
+    return JSONResponse(content=manager.ground_stations.get_payload())
+
+
+@app.post("/api/cable-routes")
+async def compute_cable_routes(req: CableRoutesRequest):
+    """Compute realistic Dijkstra routes over real TeleGeography submarine cables."""
+    h_lat = round(req.home_lat, 2)
+    h_lng = round(req.home_lng, 2)
+    h_country = req.home_country or ""
+    routes: dict[str, Any] = {}
+    for t in req.targets[:120]:
+        routes[t.key] = manager.cable_router.compute_route(
+            h_lat,
+            h_lng,
+            h_country,
+            round(t.lat, 2),
+            round(t.lng, 2),
+            t.country or "",
+        )
+    return JSONResponse(content={"routes": routes})
+
+
+@app.get("/api/satellites")
+async def get_satellites(
+    home_lat: Optional[float] = None,
+    home_lng: Optional[float] = None,
+    tracks: bool = True,
+):
+    """Return real-time propagated orbital positions of Starlink, OneWeb, ISS, GEO comms & GPS satellites."""
+    lat = home_lat if home_lat is not None else manager.home.lat
+    lng = home_lng if home_lng is not None else manager.home.lng
+    return JSONResponse(
+        content=manager.satellite_tracker.snapshot(
+            home_lat=lat, home_lng=lng, include_tracks=tracks
+        )
+    )
+
+
+@app.post("/api/satellite-routes")
+async def compute_satellite_routes(req: CableRoutesRequest):
+    """Compute live LEO satellite optical-ISL relay routes for active destinations."""
+    routes: dict[str, Any] = {}
+    for t in req.targets[:120]:
+        routes[t.key] = manager.satellite_tracker.compute_satellite_route(
+            req.home_lat,
+            req.home_lng,
+            t.lat,
+            t.lng,
+        )
+    return JSONResponse(content={"routes": routes})
+
+
+@app.post("/api/settings/home")
+async def update_home(req: HomeUpdateRequest):
+    updated = manager.update_home_location(
+        HomeLocation(
+            city=req.city,
+            country=req.country,
+            country_code=req.country_code.upper(),
+            lat=req.lat,
+            lng=req.lng,
+            public_ip=manager.home.public_ip,
+            auto_detect=req.auto_detect,
+            detected_method=req.detected_method,
+        )
+    )
+    await manager.broadcast({"type": "home_updated", "home": updated.model_dump()})
+    await manager.broadcast(manager.get_initial_snapshot())
+    return updated.model_dump()
+
+
+@app.post("/api/settings/home/detect")
+async def detect_home():
+    """Auto-detect user's real-time origin location, ISP/ASN & Cloudflare edge PoP from their internet connection."""
+    updated = await manager.auto_detect_home()
+    return updated.model_dump()
+
+
+@app.get("/api/geocode/search")
+async def api_geocode_search(q: str = "", limit: int = 8):
+    results = await geocode_search(q, limit=min(15, max(1, limit)))
+    return {"results": results}
+
+
+@app.get("/api/geocode/reverse")
+async def api_geocode_reverse(lat: float, lng: float):
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        raise HTTPException(status_code=400, detail="Invalid coordinates")
+    return await reverse_geocode(lat, lng)
+
+
+@app.post("/api/demo/toggle")
+async def toggle_demo(req: DemoToggleRequest):
+    enabled = manager.set_demo_mode(req.enabled)
+    await manager.broadcast(manager.get_initial_snapshot())
+    return {"demo_mode": enabled, "status": manager.get_status().model_dump()}
+
+
+@app.post("/api/traceroute")
+async def trigger_traceroute(req: TracerouteRequest):
+    if not req.target_ip:
+        raise HTTPException(status_code=400, detail="target_ip is required")
+
+    async def _run_and_persist() -> None:
+        trace = await manager.start_traceroute(
+            target_ip=req.target_ip,
+            target_domain=req.target_domain,
+            app_name=req.app_name,
+            flow_id=req.flow_id,
+        )
+        try:
+            await database.save_traceroute(trace, session_id=manager.recording_session_id)
+        except Exception:
+            pass
+
+    asyncio.create_task(_run_and_persist())
+    return {"accepted": True, "target_ip": req.target_ip}
+
+
+@app.get("/api/sessions")
+async def list_sessions():
+    sessions = await database.list_sessions()
+    return {"sessions": [s.model_dump() for s in sessions]}
+
+
+@app.post("/api/sessions/start")
+async def start_recording(req: StartSessionRequest):
+    if manager.recording_session_id:
+        return {
+            "session_id": manager.recording_session_id,
+            "already_recording": True,
+        }
+    label = req.name.strip() or time.strftime("Capture %Y-%m-%d %H:%M:%S")
+    sess = await database.create_session(name=label, home=manager.home, is_demo=manager.demo_mode)
+    manager.recording_session_id = sess.id
+    manager.recording_started_at = sess.started_at
+    # Immediately snapshot current state
+    if manager.flows:
+        await database.append_snapshot(sess.id, list(manager.flows.values()))
+    await manager.broadcast(
+        {
+            "type": "recording_updated",
+            "recording_session_id": sess.id,
+            "recording_started_at": sess.started_at,
+        }
+    )
+    return sess.model_dump()
+
+
+@app.post("/api/sessions/stop")
+async def stop_recording():
+    sid = manager.recording_session_id
+    if not sid:
+        return {"stopped": False}
+    manager.recording_session_id = None
+    manager.recording_started_at = None
+    finished = await database.finish_session(sid)
+    await manager.broadcast(
+        {
+            "type": "recording_updated",
+            "recording_session_id": None,
+            "recording_started_at": None,
+        }
+    )
+    return {"stopped": True, "session": finished.model_dump() if finished else None}
+
+
+@app.get("/api/sessions/{session_id}/timeline")
+async def get_session_timeline(session_id: str):
+    data = await database.get_session_timeline(session_id)
+    if "error" in data:
+        raise HTTPException(status_code=404, detail=data["error"])
+    return data
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str):
+    if manager.recording_session_id == session_id:
+        raise HTTPException(status_code=400, detail="Cannot delete an actively recording session")
+    deleted = await database.delete_session(session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"deleted": True, "id": session_id}
+
+
+@app.websocket("/ws/live")
+async def websocket_live(ws: WebSocket):
+    await ws.accept()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+
+    async def _enqueue(msg: dict[str, Any]) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(msg)
+        except asyncio.QueueFull:
+            pass
+
+    manager.subscribe(_enqueue)
+
+    async def _sender() -> None:
+        # Send complete initial state immediately
+        await ws.send_json(manager.get_initial_snapshot())
+        while True:
+            msg = await queue.get()
+            await ws.send_json(msg)
+
+    sender_task = asyncio.create_task(_sender())
+    try:
+        while True:
+            data = await ws.receive_text()
+            if data == "ping":
+                await ws.send_text("pong")
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        sender_task.cancel()
+        manager.unsubscribe(_enqueue)
+
+
+# Mount built React production frontend when present
+if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        candidate = FRONTEND_DIST_DIR / full_path
+        if full_path and candidate.exists() and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))

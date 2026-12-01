@@ -1,0 +1,419 @@
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { GlobeCanvas, type GlobeCanvasHandle } from './components/GlobeCanvas';
+import { HomeSettingsModal } from './components/HomeSettingsModal';
+import { InspectorDrawer, type DrawerTab } from './components/InspectorDrawer';
+import { MapControls } from './components/MapControls';
+import { TimelineBar } from './components/TimelineBar';
+import { TopHudBar } from './components/TopHudBar';
+import { useNetScope } from './hooks/useNetScope';
+import { cableRouteKey, useCableRoutes, useSatelliteRoutes } from './hooks/useCableRoutes';
+import { useSatellites } from './hooks/useSatellites';
+import type {
+  AppCategoryType,
+  BaseMapStyle,
+  CategoryType,
+  ConnectionFlow,
+  GroundStation,
+  ProjectionMode,
+  RouteMode,
+  SelectedCable,
+  TracerouteHop,
+} from './types/network';
+
+export default function App() {
+  const ns = useNetScope();
+  const globeRef = useRef<GlobeCanvasHandle | null>(null);
+
+  // Map & visual state (Zoom Earth defaults — start in real Subsea Cable Routing mode!)
+  const [baseStyle, setBaseStyle] = useState<BaseMapStyle>('satellite');
+  const [projection, setProjection] = useState<ProjectionMode>('globe');
+  const [routeMode, setRouteMode] = useState<RouteMode>('subsea');
+  const [showCables, setShowCables] = useState(true);
+  const [showGroundStations, setShowGroundStations] = useState(true);
+  const [showSatellites, setShowSatellites] = useState(false);
+  const [showPulses, setShowPulses] = useState(true);
+  const [autoRotate, setAutoRotate] = useState(false);
+  const [pickingHome, setPickingHome] = useState(false);
+
+  const cableRoutes = useCableRoutes(ns.home, ns.flows);
+  const satEnabled = showSatellites || routeMode === 'satellite';
+  const satellites = useSatellites(ns.home, satEnabled);
+  const satelliteRoutes = useSatelliteRoutes(ns.home, ns.flows, routeMode === 'satellite');
+
+  // Filters + per-app / per-category visibility controls
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<CategoryType | 'all'>('all');
+  const [appFilter, setAppFilter] = useState('');
+  const [countryFilter, setCountryFilter] = useState('');
+  const [hiddenApps, setHiddenApps] = useState<Set<string>>(() => new Set());
+  const [hiddenCategories, setHiddenCategories] = useState<Set<AppCategoryType>>(() => new Set());
+
+  // Inspector & modals
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('inspect');
+  const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null);
+  const [selectedCable, setSelectedCable] = useState<SelectedCable | null>(null);
+  const [selectedGroundStation, setSelectedGroundStation] = useState<GroundStation | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const availableApps = useMemo(() => {
+    return Array.from(new Set(ns.flows.map((f) => f.app_name))).sort();
+  }, [ns.flows]);
+
+  const availableCountries = useMemo(() => {
+    return Array.from(
+      new Set(ns.flows.map((f) => f.country).filter((c) => c && c !== 'Unknown')),
+    ).sort();
+  }, [ns.flows]);
+
+  // Flows matching search/category/app/country filters (shown in the Categorized Flows Tree, including hidden apps dimmed so they can be unhidden)
+  const filteredFlows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return ns.flows.filter((f) => {
+      if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
+      if (appFilter && f.app_name !== appFilter) return false;
+      if (countryFilter && f.country !== countryFilter) return false;
+      if (q) {
+        const hay = `${f.app_name} ${f.app_category || ''} ${f.connection_role || ''} ${f.domain} ${f.remote_ip} ${f.city} ${f.country} ${f.org_name} ${f.tracker_owner} ${f.app_protocol}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [ns.flows, searchQuery, categoryFilter, appFilter, countryFilter]);
+
+  // Visible flows actually drawn on the 3D globe (excludes apps/categories the user toggled hidden!)
+  const visibleGlobeFlows = useMemo(() => {
+    if (hiddenApps.size === 0 && hiddenCategories.size === 0) return filteredFlows;
+    return filteredFlows.filter((f) => {
+      if (hiddenApps.has(f.app_name)) return false;
+      if (hiddenCategories.has(f.app_category || 'Other')) return false;
+      return true;
+    });
+  }, [filteredFlows, hiddenApps, hiddenCategories]);
+
+  // Active flows transiting the currently selected Ground Station
+  const flowsAtSelectedStation = useMemo<ConnectionFlow[]>(() => {
+    if (!selectedGroundStation) return [];
+    const cityLow = selectedGroundStation.city.toLowerCase();
+    const stNameLow = selectedGroundStation.name.toLowerCase();
+    return visibleGlobeFlows.filter((f) => {
+      if ((f.city || '').toLowerCase().includes(cityLow)) return true;
+      const route = cableRoutes.get(cableRouteKey(ns.home, f));
+      if (!route?.landing_stations?.length) return false;
+      return route.landing_stations.some((ls) => {
+        const low = ls.toLowerCase();
+        return low.includes(cityLow) || stNameLow.includes(low.split(',')[0].trim());
+      });
+    });
+  }, [selectedGroundStation, visibleGlobeFlows, cableRoutes, ns.home]);
+
+  const handleToggleHideApp = useCallback((appName: string) => {
+    setHiddenApps((prev) => {
+      const next = new Set(prev);
+      if (next.has(appName)) next.delete(appName);
+      else next.add(appName);
+      return next;
+    });
+  }, []);
+
+  const handleToggleHideCategory = useCallback((cat: AppCategoryType) => {
+    setHiddenCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(cat)) next.delete(cat);
+      else next.add(cat);
+      return next;
+    });
+  }, []);
+
+  const handleShowAllHidden = useCallback(() => {
+    setHiddenApps(new Set());
+    setHiddenCategories(new Set());
+  }, []);
+
+  const selectedFlow = useMemo<ConnectionFlow | null>(() => {
+    if (!selectedFlowId) return null;
+    return ns.flows.find((f) => f.flow_id === selectedFlowId) || null;
+  }, [ns.flows, selectedFlowId]);
+
+  const selectedCableRoute = useMemo(() => {
+    if (!selectedFlow) return null;
+    return cableRoutes.get(cableRouteKey(ns.home, selectedFlow)) ?? null;
+  }, [selectedFlow, cableRoutes, ns.home]);
+
+  const selectedSatRoute = useMemo(() => {
+    if (!selectedFlow) return null;
+    return satelliteRoutes.get(cableRouteKey(ns.home, selectedFlow)) ?? null;
+  }, [selectedFlow, satelliteRoutes, ns.home]);
+
+  const trackerCount = useMemo(
+    () => ns.flows.filter((f) => f.category === 'tracker').length,
+    [ns.flows],
+  );
+
+  const handleSelectFlow = useCallback((flow: ConnectionFlow) => {
+    setSelectedFlowId(flow.flow_id);
+    setDrawerTab('inspect');
+    setDrawerOpen(true);
+  }, []);
+
+  const handleSelectHop = useCallback((hop: TracerouteHop) => {
+    if (hop.lat !== null && hop.lng !== null) {
+      globeRef.current?.flyTo(hop.lng, hop.lat, 4.8);
+    }
+  }, []);
+
+  const handleRunTraceroute = useCallback(
+    (flow: ConnectionFlow) => {
+      setSelectedFlowId(flow.flow_id);
+      setDrawerTab('inspect');
+      setDrawerOpen(true);
+      ns.triggerTraceroute(flow);
+    },
+    [ns],
+  );
+
+  const handleRouteModeChange = useCallback((mode: RouteMode) => {
+    setRouteMode(mode);
+    if (mode === 'subsea') {
+      setShowCables(true);
+    } else if (mode === 'satellite') {
+      setShowSatellites(true);
+    }
+  }, []);
+
+  const handleToggleCables = useCallback(() => {
+    const next = !showCables;
+    setShowCables(next);
+    // If user explicitly clicks "Show Cables" ON while in Direct Arcs mode, switch routing to Subsea Cables too!
+    if (next && routeMode === 'arcs') {
+      setRouteMode('subsea');
+    }
+  }, [showCables, routeMode]);
+
+  const handleToggleSatellites = useCallback(() => {
+    const currentlyVisible = showSatellites || routeMode === 'satellite';
+    if (currentlyVisible) {
+      setShowSatellites(false);
+      if (routeMode === 'satellite') {
+        setRouteMode('subsea');
+      }
+    } else {
+      setShowSatellites(true);
+    }
+  }, [showSatellites, routeMode]);
+
+  const handlePickHomeLocation = useCallback(
+    async (lat: number, lng: number) => {
+      setPickingHome(false);
+      const updated = await ns.setHomeByCoordinates(lat, lng);
+      if (updated) {
+        globeRef.current?.flyTo(updated.lng, updated.lat, 3.2, 16);
+      }
+    },
+    [ns],
+  );
+
+  const handleSaveHome = useCallback(
+    async (payload: {
+      city: string;
+      country: string;
+      country_code: string;
+      lat: number;
+      lng: number;
+      auto_detect: boolean;
+      detected_method?: string;
+    }) => {
+      await ns.updateHomeLocation(payload);
+      globeRef.current?.flyTo(payload.lng, payload.lat, 2.8, 14);
+    },
+    [ns],
+  );
+
+  const handleAutoDetectHome = useCallback(async () => {
+    const updated = await ns.autoDetectHome();
+    if (updated) {
+      globeRef.current?.flyTo(updated.lng, updated.lat, 2.8, 14);
+    }
+    return updated;
+  }, [ns]);
+
+  return (
+    <main className="relative w-screen h-screen overflow-hidden bg-[#020612]">
+      {/* 100% Full-Bleed Zoom Earth-Style 3D Globe */}
+      <GlobeCanvas
+        ref={globeRef}
+        home={ns.home}
+        flows={visibleGlobeFlows}
+        selectedFlowId={selectedFlowId}
+        activeTrace={ns.activeTrace}
+        cables={ns.cables}
+        groundStations={ns.groundStations}
+        cableRoutes={cableRoutes}
+        satelliteRoutes={satelliteRoutes}
+        satellites={satellites}
+        routeMode={routeMode}
+        selectedCableId={selectedCable?.id ?? null}
+        selectedGroundStationId={selectedGroundStation?.id ?? null}
+        baseStyle={baseStyle}
+        projection={projection}
+        showCables={showCables}
+        showGroundStations={showGroundStations}
+        showSatellites={showSatellites}
+        showPulses={showPulses}
+        autoRotate={autoRotate}
+        pickingHome={pickingHome}
+        onSelectFlow={handleSelectFlow}
+        onSelectCable={(c) => {
+          setSelectedCable(c);
+          if (c) setSelectedGroundStation(null);
+        }}
+        onSelectGroundStation={(gs) => {
+          setSelectedGroundStation(gs);
+          if (gs) setSelectedCable(null);
+        }}
+        onSelectHop={handleSelectHop}
+        onPickHomeLocation={handlePickHomeLocation}
+        onCancelPickHome={() => setPickingHome(false)}
+        onUserInteract={() => {
+          if (autoRotate) setAutoRotate(false);
+        }}
+      />
+
+      {/* Top Floating Glass HUD Bar */}
+      <TopHudBar
+        connected={ns.connected}
+        home={ns.home}
+        status={ns.status}
+        privacy={ns.privacy}
+        bandwidth={ns.bandwidth}
+        bwHistory={ns.bwHistory}
+        isReplayMode={ns.isReplayMode}
+        totalFlows={ns.flows.length}
+        visibleFlows={visibleGlobeFlows.length}
+        trackerCount={trackerCount}
+        appCount={availableApps.length}
+        searchQuery={searchQuery}
+        categoryFilter={categoryFilter}
+        appFilter={appFilter}
+        countryFilter={countryFilter}
+        availableApps={availableApps}
+        availableCountries={availableCountries}
+        drawerOpen={drawerOpen}
+        onSearchChange={setSearchQuery}
+        onCategoryChange={setCategoryFilter}
+        onAppFilterChange={setAppFilter}
+        onCountryFilterChange={setCountryFilter}
+        onToggleDrawer={() => setDrawerOpen((v) => !v)}
+        onOpenPrivacy={() => {
+          setDrawerTab('privacy');
+          setDrawerOpen(true);
+        }}
+        onToggleDemo={() => ns.toggleDemoMode(!ns.status?.demo_mode)}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {/* Right Slide-Over Inspector, Categorized Flows, Traceroute & Privacy Drawer */}
+      <InspectorDrawer
+        open={drawerOpen}
+        activeTab={drawerTab}
+        flows={filteredFlows}
+        visibleFlowCount={visibleGlobeFlows.length}
+        status={ns.status}
+        selectedFlow={selectedFlow}
+        selectedCableRoute={selectedCableRoute}
+        selectedSatRoute={selectedSatRoute}
+        groundStations={ns.groundStations}
+        routeMode={routeMode}
+        activeTrace={ns.activeTrace}
+        privacy={ns.privacy}
+        hiddenApps={hiddenApps}
+        hiddenCategories={hiddenCategories}
+        appFilter={appFilter}
+        onClose={() => setDrawerOpen(false)}
+        onTabChange={setDrawerTab}
+        onSelectFlow={handleSelectFlow}
+        onSelectGroundStation={(gs) => {
+          setSelectedGroundStation(gs);
+          setSelectedCable(null);
+        }}
+        onRunTraceroute={handleRunTraceroute}
+        onClearTrace={ns.clearTrace}
+        onFlyTo={(lng, lat, zoom) => globeRef.current?.flyTo(lng, lat, zoom)}
+        onFilterByApp={(appName) => {
+          setAppFilter((prev) => (prev === appName ? '' : appName));
+        }}
+        onToggleHideApp={handleToggleHideApp}
+        onToggleHideCategory={handleToggleHideCategory}
+        onShowAllHidden={handleShowAllHidden}
+      />
+
+      {/* Bottom-Left Ground Station Card, Path Mode Switcher & Legend + Bottom-Right Zoom Earth Map Controls */}
+      <MapControls
+        baseStyle={baseStyle}
+        projection={projection}
+        routeMode={routeMode}
+        showCables={showCables}
+        showGroundStations={showGroundStations}
+        showSatellites={showSatellites}
+        showPulses={showPulses}
+        autoRotate={autoRotate}
+        drawerOpen={drawerOpen}
+        cableCount={ns.cables?.cable_count ?? 0}
+        groundStationCount={ns.groundStations.length}
+        satelliteCount={satellites?.count ?? ns.status?.satellite_count ?? 0}
+        overheadSatelliteCount={satellites?.overhead_count ?? 0}
+        selectedCable={selectedCable}
+        selectedGroundStation={selectedGroundStation}
+        flowsAtGroundStation={flowsAtSelectedStation}
+        onBaseStyleChange={setBaseStyle}
+        onRouteModeChange={handleRouteModeChange}
+        onProjectionToggle={() =>
+          setProjection((p) => (p === 'globe' ? 'mercator' : 'globe'))
+        }
+        onToggleCables={handleToggleCables}
+        onToggleGroundStations={() => setShowGroundStations((v) => !v)}
+        onToggleSatellites={handleToggleSatellites}
+        onTogglePulses={() => setShowPulses((v) => !v)}
+        onToggleAutoRotate={() => setAutoRotate((v) => !v)}
+        onZoomIn={() => globeRef.current?.zoomIn()}
+        onZoomOut={() => globeRef.current?.zoomOut()}
+        onResetHome={() => globeRef.current?.resetHome()}
+        onClearCable={() => setSelectedCable(null)}
+        onClearGroundStation={() => setSelectedGroundStation(null)}
+        onSelectFlow={handleSelectFlow}
+      />
+
+      {/* Bottom-Center Zoom Earth Record & SQLite Replay Timeline Bar */}
+      <TimelineBar
+        isRecording={Boolean(ns.status?.recording_session_id)}
+        recordingStartedAt={ns.status?.recording_started_at ?? null}
+        isReplayMode={ns.isReplayMode}
+        replaySession={ns.replaySession}
+        replayFrames={ns.replayFrames}
+        replayIndex={ns.replayIndex}
+        replayPlaying={ns.replayPlaying}
+        replaySpeed={ns.replaySpeed}
+        sessions={ns.sessions}
+        onStartRecording={() => ns.startRecording()}
+        onStopRecording={() => ns.stopRecording()}
+        onLoadSession={(id) => ns.loadReplaySession(id)}
+        onDeleteSession={(id) => ns.deleteSession(id)}
+        onExitReplay={() => ns.exitReplayMode()}
+        onSetReplayIndex={ns.setReplayIndex}
+        onSetReplayPlaying={ns.setReplayPlaying}
+        onSetReplaySpeed={ns.setReplaySpeed}
+      />
+
+      {/* Home Origin & Diagnostics Modal */}
+      <HomeSettingsModal
+        open={settingsOpen}
+        home={ns.home}
+        status={ns.status}
+        onClose={() => setSettingsOpen(false)}
+        onSaveHome={handleSaveHome}
+        onAutoDetectHome={handleAutoDetectHome}
+        onStartPickOnGlobe={() => setPickingHome(true)}
+      />
+    </main>
+  );
+}

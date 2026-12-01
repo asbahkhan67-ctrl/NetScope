@@ -1,0 +1,412 @@
+"""
+Comprehensive automated verification suite for NetScope:
+  1. BU-welded SubmarineCableRouter accuracy across multiple global origins
+  2. Real-time Anycast Edge, rDNS IATA extraction, Speed-of-Light RTT physics & Satellite ISP detection
+  3. Traceroute private-hop zig-zag prevention & hostname/anycast hop correction
+  4. Live CelesTrak orbital satellite propagation & LEO relay routing
+  5. End-to-end REST & WebSocket API checks (when --live is passed)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import httpx
+
+from backend.capture.traceroute import TracerouteRunner
+from backend.enrichment.anycast import (
+    is_satellite_asn_or_org,
+    parse_hostname_location,
+    resolve_intelligent_location,
+)
+from backend.enrichment.cable_router import SubmarineCableRouter
+from backend.enrichment.geoip import (
+    GeoIPEnricher,
+    geocode_search,
+    haversine_km,
+    is_local_or_private,
+    reverse_geocode,
+)
+from backend.enrichment.satellites import FALLBACK_ELEMENTS, SatelliteTracker, propagate_gp_element, _parse_epoch_unix
+from backend.models import HomeLocation
+
+
+def test_submarine_cable_router() -> None:
+    print("\n[TEST 1] BU-Welded Submarine Cable Router...")
+    router = SubmarineCableRouter()
+    assert router.ready, "Cable router failed to initialize"
+    assert len(router.landing_nodes) > 900, f"Unexpected landing node count: {len(router.landing_nodes)}"
+
+    # 1a. Pakistan -> regional & intercontinental targets
+    pk_cases = [
+        ("Dubai", 25.2048, 55.2708, "United Arab Emirates", "subsea", 3000.0, "Karachi"),
+        ("Bahrain", 26.2285, 50.5860, "Bahrain", "subsea", 3600.0, "Karachi"),
+        ("Riyadh", 24.7136, 46.6753, "Saudi Arabia", "subsea", 4200.0, "Karachi"),
+        ("Mumbai", 19.0760, 72.8777, "India", "subsea", 2600.0, "Karachi"),
+        ("Singapore", 1.3521, 103.8198, "Singapore", "subsea", 8500.0, "Karachi"),
+        ("Frankfurt", 50.1109, 8.6821, "Germany", "subsea", 11800.0, "Karachi"),
+        ("London", 51.5074, -0.1278, "United Kingdom", "subsea", 14500.0, "Karachi"),
+        ("Dublin", 53.3498, -6.2603, "Ireland", "subsea", 14800.0, "Karachi"),
+        ("Ashburn", 39.0438, -77.4874, "United States", "subsea", 19500.0, "Karachi"),
+        ("Montreal", 45.5017, -73.5673, "Canada", "subsea", 20000.0, "Karachi"),
+        ("Toronto", 43.6532, -79.3832, "Canada", "subsea", 20000.0, "Karachi"),
+        ("Tokyo", 35.6762, 139.6503, "Japan", "subsea", 14500.0, "Karachi"),
+        ("Sydney", -33.8688, 151.2093, "Australia", "subsea", 17500.0, "Karachi"),
+    ]
+    for name, lat, lng, country, exp_type, max_km, exp_gw0 in pk_cases:
+        r = router.compute_route(32.58, 71.54, "Pakistan", lat, lng, country)
+        assert r["route_type"] == exp_type, f"{name}: expected {exp_type}, got {r['route_type']}"
+        assert r["fiber_km"] <= max_km, f"{name}: fiber_km {r['fiber_km']} exceeded {max_km}"
+        assert len(r["cables"]) >= 1, f"{name}: expected real subsea cables"
+        assert len(r["subsea_coords"]) >= 1, f"{name}: missing subsea geometry"
+        assert exp_gw0 in r["landing_stations"][0], f"{name}: expected origin {exp_gw0}, got {r['landing_stations']}"
+        # Ensure NO freshwater lake or offshore island artifacts
+        joined = " | ".join(r["landing_stations"])
+        assert "Konstanz" not in joined, f"{name}: Lake Constance artifact in {joined}"
+        assert "Bermuda" not in joined, f"{name}: Bermuda island artifact in {joined}"
+        # Ensure destination landing station isn't thousands of km across an ocean from target
+        end_pt = r["full_path"][-1]
+        assert haversine_km(lat, lng, end_pt[1], end_pt[0]) < 15.0, f"{name}: full_path does not terminate at target"
+
+    # 1b. Domestic short route stays terrestrial
+    r_dom = router.compute_route(32.58, 71.54, "Pakistan", 31.52, 74.36, "Pakistan")
+    assert r_dom["route_type"] == "terrestrial", f"Domestic PK->Lahore should be terrestrial, got {r_dom['route_type']}"
+
+    # 1c. Paris must land in Marseille (not detour 13,000km around Spain/Portugal to Plerin!)
+    r_paris = router.compute_route(32.58, 71.54, "Pakistan", 48.8566, 2.3522, "France")
+    assert r_paris["route_type"] == "subsea", f"Paris should be subsea, got {r_paris['route_type']}"
+    assert r_paris["fiber_km"] <= 11200.0, f"Paris detoured too far: {r_paris['fiber_km']} km via {r_paris['landing_stations']}"
+    assert any("Marseille" in s for s in r_paris["landing_stations"]), f"Paris missed Marseille: {r_paris['landing_stations']}"
+
+    # 1d. Narrow cross-sea corridors & PK<->IN subsea peering (no fake overland across closed border)
+    for label, args in [
+        ("Dubai->Doha", (25.20, 55.27, "United Arab Emirates", 25.29, 51.53, "Qatar")),
+        ("London->Amsterdam", (51.51, -0.13, "United Kingdom", 52.37, 4.90, "Netherlands")),
+        ("Lahore->NewDelhi", (31.56, 74.35, "Pakistan", 28.61, 77.21, "India")),
+    ]:
+        r_short = router.compute_route(*args)
+        assert r_short["route_type"] == "subsea" and len(r_short["cables"]) >= 1, (
+            f"{label} should route over real submarine cable, got {r_short['route_type']}"
+        )
+
+    # 1e. Global arbitrary origins ("choose my location anywhere")
+    global_pairs = [
+        ("London->NewYork", 51.51, -0.13, "United Kingdom", 40.71, -74.01, "United States"),
+        ("Dubai->Singapore", 25.20, 55.27, "United Arab Emirates", 1.35, 103.82, "Singapore"),
+        ("Tokyo->SanJose", 35.68, 139.65, "Japan", 37.34, -121.89, "United States"),
+        ("NewYork->Frankfurt", 40.71, -74.01, "United States", 50.11, 8.68, "Germany"),
+    ]
+    for label, hlat, hlng, hc, tlat, tlng, tc in global_pairs:
+        r = router.compute_route(hlat, hlng, hc, tlat, tlng, tc)
+        assert r["route_type"] == "subsea" and len(r["cables"]) >= 1, f"{label} failed subsea routing"
+    print("  PASS: All 22 submarine cable routes verified with BU welding, Marseille hub & zero artifacts!")
+
+
+def test_anycast_rdns_and_physics() -> None:
+    print("\n[TEST 2] Real-Time Anycast, rDNS IATA & Speed-of-Light RTT Physics...")
+    geoip = GeoIPEnricher()
+    home_pk = HomeLocation(
+        city="Mianwali",
+        country="Pakistan",
+        country_code="PK",
+        lat=32.5839,
+        lng=71.5370,
+        auto_detect=True,
+        cf_colo="KHI",
+    )
+
+    # 2a. User's EXACT League of Legends / Riot Cloudflare & CloudFront IPs must NEVER route to Canada or Seattle!
+    anycast_cases = [
+        ("104.16.55.40", "League of Legends Cloudflare", 52.0, "PK", "Karachi"),
+        ("104.16.56.40", "Riot Client Cloudflare", 65.0, "PK", "Karachi"),
+        ("172.64.0.1", "Cloudflare ASN=0 block", 48.0, "PK", "Karachi"),
+        ("162.159.135.234", "Discord Cloudflare", 50.0, "PK", "Karachi"),
+        ("151.101.1.69", "Fastly Anycast", 62.0, None, None),
+        ("2600:9000:2381:be00:18:3d46:fdc0:93a1", "Riot CloudFront IPv6", 91.7, None, None),
+        ("2620:107:4000:cfff::f208:7c51", "AWS Edge IPv6 Hop 14", 109.7, None, None),
+        ("13.107.42.14", "Microsoft Edge Anycast", 60.0, None, None),
+    ]
+    for ip, desc, rtt, exp_cc, exp_city_sub in anycast_cases:
+        raw = geoip.lookup(ip)
+        res = resolve_intelligent_location(
+            ip_str=ip, raw_geo=raw, home=home_pk, rtt_ms=rtt, live_cf_colo="KHI"
+        )
+        assert res["is_anycast"], f"{desc} ({ip}) not flagged as anycast"
+        assert res["country_code"] not in ("CA", "US"), f"{desc} ({ip}) STILL resolved to {res['country']}!"
+        assert "New Delhi" not in res["city"], f"{desc} ({ip}) falsely routed overland from PK to New Delhi: {res}"
+        assert res["geo_corrected"], f"{desc} ({ip}) should be marked geo_corrected"
+        assert res["geo_note"], f"{desc} ({ip}) missing explanation note"
+        if exp_cc:
+            assert res["country_code"] == exp_cc, f"{desc}: expected {exp_cc}, got {res['country_code']}"
+        if exp_city_sub:
+            assert exp_city_sub in res["city"], f"{desc}: expected {exp_city_sub} in {res['city']}"
+
+    # 2a-ii. Riot Games AS6507 Middle East traffic resolves to real Riot regional hub (Bahrain/Dubai/Mumbai, NOT Karachi or LA!)
+    riot_raw = geoip.lookup("104.160.131.3")
+    riot_res = resolve_intelligent_location("104.160.131.3", riot_raw, home_pk, rtt_ms=65.0, live_cf_colo="KHI")
+    assert riot_res["geo_corrected"] and riot_res["country_code"] in ("BH", "AE", "IN"), (
+        f"Riot AS6507 at 65ms resolved to wrong region: {riot_res}"
+    )
+
+    # 2b. When user moves custom location to New York/London:
+    #     - Anycast resolves to London/New York (NOT Karachi or Toronto)
+    #     - Real non-Anycast servers (e.g. Islamabad, Pakistan at 31ms physical RTT) are NEVER corrupted to Newark!
+    home_uk = HomeLocation(
+        city="London", country="United Kingdom", country_code="GB", lat=51.5074, lng=-0.1278, auto_detect=False, cf_colo="KHI"
+    )
+    res_uk = resolve_intelligent_location(
+        "104.16.55.40", geoip.lookup("104.16.55.40"), home_uk, live_cf_colo="KHI", physical_coords=(31.56, 74.35)
+    )
+    assert res_uk["country_code"] == "GB" and "London" in res_uk["city"], f"London Anycast failed: {res_uk}"
+
+    home_ny = HomeLocation(
+        city="New York", country="United States", country_code="US", lat=40.7128, lng=-74.0060, auto_detect=False, cf_colo="KHI"
+    )
+    pk_isp_geo = {"city": "Islamabad", "country": "Pakistan", "country_code": "PK", "lat": 33.6844, "lng": 73.0479, "asn": 59257, "org": "CMPak Limited"}
+    res_ny_pk = resolve_intelligent_location(
+        "2402:ad80:20:11::795b:29b9", pk_isp_geo, home_ny, rtt_ms=30.9, live_cf_colo="KHI", physical_coords=(31.56, 74.35)
+    )
+    assert not res_ny_pk["geo_corrected"] and res_ny_pk["country_code"] == "PK", (
+        f"Custom New York origin corrupted real PK server via local RTT: {res_ny_pk}"
+    )
+
+    # Pinning a nearby hometown (Mianwali near physical Lahore) STILL applies RTT physics accurately!
+    home_mianwali_manual = HomeLocation(
+        city="Mianwali", country="Pakistan", country_code="PK", lat=32.5839, lng=71.5370, auto_detect=False, cf_colo="KHI"
+    )
+    fake_ca = {"city": "Toronto", "country": "Canada", "country_code": "CA", "lat": 43.6532, "lng": -79.3832, "asn": 15169, "org": "Google LLC"}
+    res_mw = resolve_intelligent_location(
+        "2001:4860:4845:400::", fake_ca, home_mianwali_manual, rtt_ms=62.0, live_cf_colo="KHI", physical_coords=(31.56, 74.35)
+    )
+    assert res_mw["geo_corrected"] and res_mw["country_code"] != "CA", (
+        f"Nearby manual pin Mianwali should still run RTT physics: {res_mw}"
+    )
+
+    # RFC 6598 CGNAT 100.64.0.0/10 is recognized as local/private ISP range
+    assert is_local_or_private("100.64.0.1") and is_local_or_private("100.127.255.254")
+    assert not is_local_or_private("104.16.55.40")
+
+    # 2c. Real carrier rDNS IATA hostnames from user's own traceroutes
+    rdns_cases = [
+        ("ae61-0.ier01.dxb20.ntwk.msn.net", "DXB", "Dubai", "AE"),
+        ("be1013.owr02.dxb21.ntwk.msn.net", "DXB", "Dubai", "AE"),
+        ("be13.owr02.bom32.ntwk.msn.net", "BOM", "Mumbai", "IN"),
+        ("ae124-0.rwa03.pnq21.ntwk.msn.net", "PNQ", "Pune", "IN"),
+        ("ffm-b5-link.ip.twelve99.net", "FFM", "Frankfurt", "DE"),
+        ("static.khi77.pie.net.pk", "KHI", "Karachi", "PK"),
+        ("core-lhr-02.pie.net.pk", "LHE", "Lahore", "PK"),
+        ("mct01s01-in-f14.1e100.net", "MCT", "Muscat", "OM"),
+    ]
+    for host, exp_code, exp_city, exp_cc in rdns_cases:
+        parsed = parse_hostname_location(host)
+        assert parsed is not None, f"Failed to parse rDNS {host}"
+        assert parsed[0] == exp_code and parsed[1] == exp_city and parsed[3] == exp_cc, f"Mismatch for {host}: {parsed}"
+
+    # 2d. Speed-of-Light RTT Physics check on non-anycast IP with impossible latency
+    fake_far_geo = {
+        "city": "Toronto", "country": "Canada", "country_code": "CA",
+        "lat": 43.6532, "lng": -79.3832, "asn": 12345, "org": "Some Game Host",
+    }
+    res_fast = resolve_intelligent_location("203.0.113.10", fake_far_geo, home_pk, rtt_ms=42.0)
+    assert res_fast["geo_corrected"] and res_fast["country_code"] != "CA", f"Physics failed to catch 42ms Toronto: {res_fast}"
+    res_real = resolve_intelligent_location("203.0.113.10", fake_far_geo, home_pk, rtt_ms=225.0)
+    assert not res_real["geo_corrected"] and res_real["country_code"] == "CA", f"Physics falsely overrode 225ms Toronto: {res_real}"
+
+    # 2e. Satellite ISP detection
+    assert is_satellite_asn_or_org(14593, "SpaceX Services, Inc.")
+    assert is_satellite_asn_or_org(0, "Viasat Satellite Broadband")
+    assert not is_satellite_asn_or_org(17557, "Pakistan Telecommunication Company Limited")
+    print("  PASS: Anycast correction, rDNS IATA codes, speed-of-light RTT physics & Satellite ISP verified!")
+
+
+def test_traceroute_hop_enrichment() -> None:
+    print("\n[TEST 3] Traceroute Private-Hop Zig-Zag Prevention & Anycast Correction...")
+    geoip = GeoIPEnricher()
+    runner = TracerouteRunner(geoip=geoip, scapy_active=False)
+    home = HomeLocation(
+        city="Mianwali", country="Pakistan", country_code="PK", lat=32.5839, lng=71.5370, auto_detect=True, cf_colo="KHI"
+    )
+
+    # Hop 1: Home router
+    h1 = runner._enrich_hop(1, "192.168.1.1", 0.6, False, home, home.lat, home.lng, 0.0, has_left_home=False)
+    assert h1.city == "Mianwali" and h1.is_private
+    # Hop 7: Karachi PTCL public router
+    h7 = runner._enrich_hop(7, "119.156.25.49", 33.0, False, home, h1.lat, h1.lng, h1.rtt_ms, has_left_home=False)
+    assert h7.country_code == "PK" and not h7.is_private and h7.lat is not None
+    # Hop 8: Private MPLS 10.253.8.20 AFTER leaving home -> must stay anchored at Hop 7 (NOT snap back to Mianwali!)
+    h8 = runner._enrich_hop(
+        8, "10.253.8.20", 36.0, False, home, h7.lat, h7.lng, h7.rtt_ms,
+        has_left_home=True, prev_city=h7.city, prev_country=h7.country, prev_cc=h7.country_code,
+    )
+    assert h8.lat == h7.lat and h8.lng == h7.lng and h8.city == h7.city, f"Private hop snapped back! {h8}"
+    # Hop 11: Microsoft router whose DB-IP says Bangkok but rDNS says dxb20 (Dubai)
+    h11 = runner._enrich_hop(
+        11, "104.44.36.139", 68.0, False, home, h8.lat, h8.lng, h8.rtt_ms,
+        hostname="ae61-0.ier01.dxb20.ntwk.msn.net", has_left_home=True,
+    )
+    assert h11.city == "Dubai" and h11.country_code == "AE", f"rDNS override failed: {h11}"
+    # Hop 12: League of Legends Cloudflare IP 104.16.55.40 at 52ms -> must NOT jump to Toronto!
+    h12 = runner._enrich_hop(
+        12, "104.16.55.40", 52.0, False, home, h8.lat, h8.lng, h8.rtt_ms, has_left_home=True
+    )
+    assert h12.country_code == "PK" and "Karachi" in h12.city, f"Anycast hop jumped to Canada! {h12}"
+    print("  PASS: Traceroute private MPLS anchoring, rDNS IATA & Anycast hop correction verified!")
+
+
+def test_satellites() -> None:
+    print("\n[TEST 4] Live Orbital Satellite Propagator & LEO Relay Router...")
+    st = SatelliteTracker()
+    assert st.ready and len(st.elements) >= 80, f"Satellite catalog too small: {len(st.elements)}"
+
+    t0 = time.time()
+    snap1 = st.snapshot(32.5839, 71.5370, ts=t0, include_tracks=True)
+    snap2 = st.snapshot(32.5839, 71.5370, ts=t0 + 60.0, include_tracks=False)
+    assert snap1["count"] >= 80
+    assert len(snap1["tracks"]) >= 1, "Missing orbital ground tracks for space stations"
+
+    for s in snap1["satellites"]:
+        assert -90.0 <= s["lat"] <= 90.0, f"Invalid lat: {s}"
+        assert -180.0 <= s["lng"] <= 180.0, f"Invalid lng: {s}"
+        assert s["alt_km"] > 200.0, f"Invalid altitude: {s}"
+        assert 2.0 <= s["velocity_kms"] <= 9.0, f"Invalid orbital velocity: {s}"
+
+    # Verify ISS actually moved over 60 seconds (~460 km!)
+    iss1 = next(s for s in snap1["satellites"] if s["constellation"] == "station")
+    iss2 = next(s for s in snap2["satellites"] if s["norad_id"] == iss1["norad_id"])
+    moved = haversine_km(iss1["lat"], iss1["lng"], iss2["lat"], iss2["lng"])
+    assert 250.0 < moved < 600.0, f"Unexpected 60s ISS ground motion: {moved} km"
+
+    # Verify fallback GEO longitude calibration (PAKSAT-MM1 at 38.2°E)
+    paksat = next(e for e in FALLBACK_ELEMENTS if "PAKSAT" in e["OBJECT_NAME"])
+    paksat_pos = propagate_gp_element(paksat, _parse_epoch_unix(paksat["EPOCH"]))
+    assert paksat_pos is not None and abs(paksat_pos["lng"] - 38.2) < 2.0, (
+        f"Fallback PAKSAT-MM1 GEO longitude miscalibrated: {paksat_pos}"
+    )
+
+    # Verify LEO Satellite relay route
+    r = st.compute_satellite_route(32.5839, 71.5370, 50.1109, 8.6821, ts=t0)
+    assert r["route_type"] == "satellite"
+    assert len(r["satellites"]) >= 1
+    assert r["slant_km"] >= r["direct_km"]
+    assert 20.0 <= r["min_sat_rtt_ms"] <= 180.0
+    print(f"  PASS: {snap1['count']} live satellites, ISS moved {moved:.1f}km/min, LEO relay {r['slant_km']}km ({r['min_sat_rtt_ms']}ms)!")
+
+
+async def test_geocoding_and_live_api(check_live: bool) -> None:
+    print("\n[TEST 5] Worldwide Geocoding & Reverse Geocoding...")
+    hits = await geocode_search("Mianwali")
+    assert len(hits) >= 1 and any("Mianwali" in h["city"] for h in hits), f"Mianwali search failed: {hits}"
+    hits_dubai = await geocode_search("Dubai")
+    assert len(hits_dubai) >= 1 and hits_dubai[0]["country_code"] == "AE", f"Dubai search failed: {hits_dubai}"
+    hits_empty = await geocode_search("")
+    assert len(hits_empty) >= 1, "Empty search should return default suggestions"
+
+    rev = await reverse_geocode(25.2048, 55.2708)
+    assert rev["country_code"] == "AE", f"Reverse geocode Dubai failed: {rev}"
+    print("  PASS: Worldwide city search & reverse geocoding verified!")
+
+    if not check_live:
+        return
+
+    print("\n[TEST 6] Live FastAPI Endpoints (/api/cable-routes, /api/satellites, /api/geocode, /api/settings)...")
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:8765", timeout=15.0) as client:
+        st = (await client.get("/api/status")).json()
+        assert st["satellites_loaded"] and st["satellite_count"] >= 80
+        assert st["cables_loaded"] and st["cable_count"] > 100
+
+        sats = (await client.get("/api/satellites")).json()
+        assert sats["count"] >= 80
+
+        cr = (
+            await client.post(
+                "/api/cable-routes",
+                json={
+                    "home_lat": 32.58,
+                    "home_lng": 71.54,
+                    "home_country": "Pakistan",
+                    "targets": [
+                        {"key": "fra", "lat": 50.11, "lng": 8.68, "country": "Germany"},
+                        {"key": "dxb", "lat": 25.20, "lng": 55.27, "country": "United Arab Emirates"},
+                    ],
+                },
+            )
+        ).json()
+        assert cr["routes"]["fra"]["route_type"] == "subsea"
+        assert cr["routes"]["dxb"]["route_type"] == "subsea"
+
+        sr = (
+            await client.post(
+                "/api/satellite-routes",
+                json={
+                    "home_lat": 32.58,
+                    "home_lng": 71.54,
+                    "home_country": "Pakistan",
+                    "targets": [{"key": "fra", "lat": 50.11, "lng": 8.68, "country": "Germany"}],
+                },
+            )
+        ).json()
+        assert sr["routes"]["fra"]["route_type"] == "satellite"
+        assert len(sr["routes"]["fra"]["satellites"]) >= 1
+
+        geo = (await client.get("/api/geocode/search", params={"q": "Tokyo"})).json()
+        assert len(geo["results"]) >= 1 and geo["results"][0]["country_code"] == "JP"
+
+        bad_rev = await client.get("/api/geocode/reverse", params={"lat": 999, "lng": 0})
+        assert bad_rev.status_code == 400, f"Invalid coords should return 400, got {bad_rev.status_code}"
+
+        # Save original home, test detect & restore cleanly
+        orig_home = st["home"]
+        det = (await client.post("/api/settings/home/detect")).json()
+        assert det["auto_detect"] is True and det["country_code"] != ""
+        # Verify updating custom home works too
+        custom = (
+            await client.post(
+                "/api/settings/home",
+                json={
+                    "city": "Dubai",
+                    "country": "United Arab Emirates",
+                    "country_code": "AE",
+                    "lat": 25.2048,
+                    "lng": 55.2708,
+                    "auto_detect": False,
+                    "detected_method": "map_pick",
+                },
+            )
+        ).json()
+        assert custom["city"] == "Dubai" and custom["country_code"] == "AE"
+        # Restore to auto-detected home so app starts cleanly in intelligent auto-detect mode
+        await client.post(
+            "/api/settings/home",
+            json={
+                "city": det["city"],
+                "country": det["country"],
+                "country_code": det["country_code"],
+                "lat": det["lat"],
+                "lng": det["lng"],
+                "auto_detect": True,
+                "detected_method": "ip_auto",
+            },
+        )
+    print("  PASS: All live REST API endpoints verified!")
+
+
+def main() -> int:
+    check_live = "--live" in sys.argv
+    test_submarine_cable_router()
+    test_anycast_rdns_and_physics()
+    test_traceroute_hop_enrichment()
+    test_satellites()
+    asyncio.run(test_geocoding_and_live_api(check_live=check_live))
+    print("\nALL AUTOMATED TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
