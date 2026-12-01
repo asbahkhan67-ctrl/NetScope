@@ -87,6 +87,7 @@ interface InspectorDrawerProps {
 const DOMAIN_SOURCE_LABELS: Record<string, string> = {
   dns: 'Layer 7 DNS Reply',
   tls_sni: 'TLS ClientHello SNI',
+  tls_cert: 'TLS Server Certificate',
   os_cache: 'OS DNS Cache',
   rdns: 'Reverse DNS (PTR)',
   asn: 'Offline ASN DB',
@@ -117,6 +118,7 @@ const APP_CATEGORY_META: Record<
 };
 
 const CONFIDENCE_LABELS: Record<string, { label: string; cls: string }> = {
+  verified_edge: { label: 'Verified Edge PoP', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40' },
   verified_hop: { label: 'Verified Router Hop', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40' },
   verified_rdns: { label: 'Verified DNS Code', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40' },
   anycast_edge: { label: 'Anycast Edge', cls: 'bg-sky-500/20 text-sky-300 border-sky-400/40' },

@@ -306,6 +306,7 @@ class PsutilPoller:
 
     def __init__(self) -> None:
         self._proc_cache: dict[int, tuple[str, str, str, float]] = {}
+        self._pid_io_prev: dict[int, tuple[int, float]] = {}
         self._last_net_io = None
         self._last_io_time = 0.0
         self.last_system_bps_in = 0.0
@@ -349,6 +350,37 @@ class PsutilPoller:
         except Exception:
             pass
         return self.last_system_bps_in, self.last_system_bps_out
+
+    def sample_pid_io_deltas(self, pids: set[int]) -> dict[int, int]:
+        """
+        Return per-PID live OS I/O byte deltas (unprivileged on Windows & Linux) so Standard Mode
+        attributes network throughput only to processes actually performing I/O rather than idle sockets.
+        """
+        now = time.time()
+        deltas: dict[int, int] = {}
+        if len(self._pid_io_prev) > 512:
+            cutoff = now - 30.0
+            self._pid_io_prev = {k: v for k, v in self._pid_io_prev.items() if v[1] >= cutoff}
+
+        for pid in pids:
+            if pid <= 0:
+                continue
+            try:
+                io = psutil.Process(pid).io_counters()
+                total = int(
+                    getattr(io, "read_bytes", 0)
+                    + getattr(io, "write_bytes", 0)
+                    + getattr(io, "other_bytes", 0)
+                )
+                prev = self._pid_io_prev.get(pid)
+                self._pid_io_prev[pid] = (total, now)
+                if prev is not None and (now - prev[1]) <= 5.0:
+                    deltas[pid] = max(0, total - prev[0])
+                else:
+                    deltas[pid] = 0
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, AttributeError, OSError):
+                deltas[pid] = 0
+        return deltas
 
     def poll_udp_port_map(self) -> dict[int, tuple[int, str, str, str]]:
         """Map local bound UDP ports (even unconnected game sockets!) to (pid, process_name, app_name, exe_path)."""
@@ -409,7 +441,11 @@ class PsutilPoller:
                 local_ip = local_ip[7:]
 
             l4_proto = "TCP" if c.type == socket.SOCK_STREAM else "UDP"
-            status = str(c.status or ("CONNECTED" if l4_proto == "UDP" else "UNKNOWN"))
+            raw_status = str(c.status or "")
+            if l4_proto == "UDP" and raw_status in ("", "NONE"):
+                status = "ACTIVE"
+            else:
+                status = raw_status or "UNKNOWN"
             pid = int(c.pid or 0)
             if status in ("LISTEN", "CLOSE") or (status == "TIME_WAIT" and pid == 0):
                 continue

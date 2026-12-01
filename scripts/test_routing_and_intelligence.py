@@ -203,6 +203,10 @@ def test_anycast_rdns_and_physics() -> None:
         ("static.khi77.pie.net.pk", "KHI", "Karachi", "PK"),
         ("core-lhr-02.pie.net.pk", "LHE", "Lahore", "PK"),
         ("mct01s01-in-f14.1e100.net", "MCT", "Muscat", "OM"),
+        ("fjr02s04-in-x0e.1e100.net", "FJR", "Fujairah", "AE"),
+        ("edge-star-mini6-shv-02-mct1.facebook.com", "MCT", "Muscat", "OM"),
+        ("text-lb.eqsin.wikimedia.org", "SIN", "Singapore", "SG"),
+        ("ipv6-c001-lhr001-ix.1.oca.nflxvideo.net", "LHR", "London", "GB"),
     ]
     for host, exp_code, exp_city, exp_cc in rdns_cases:
         parsed = parse_hostname_location(host)
@@ -218,6 +222,86 @@ def test_anycast_rdns_and_physics() -> None:
     assert res_fast["geo_corrected"] and res_fast["country_code"] != "CA", f"Physics failed to catch 42ms Toronto: {res_fast}"
     res_real = resolve_intelligent_location("203.0.113.10", fake_far_geo, home_pk, rtt_ms=225.0)
     assert not res_real["geo_corrected"] and res_real["country_code"] == "CA", f"Physics falsely overrode 225ms Toronto: {res_real}"
+
+    # 2f. Live Edge Header PoP Verification, High-RTT Cloudflare Guard, Unicast Akamai & Subsea Fiber Matching
+    cable_router = SubmarineCableRouter()
+    fiber_fn = lambda tlat, tlng, tc: cable_router.compute_route(
+        home_pk.lat, home_pk.lng, home_pk.country, tlat, tlng, tc
+    ).get("fiber_km")
+
+    cf_sin_raw = geoip.lookup("2606:4700::6810:89d1")
+    cf_sin_hdr = resolve_intelligent_location(
+        "2606:4700::6810:89d1",
+        cf_sin_raw,
+        home_pk,
+        rtt_ms=128.0,
+        live_cf_colo="KHI",
+        verified_edge_pop=("SIN", "CF-RAY header (SIN)"),
+        fiber_km_fn=fiber_fn,
+    )
+    assert cf_sin_hdr["country_code"] == "SG" and cf_sin_hdr["geo_confidence"] == "verified_edge", (
+        f"Verified CF-RAY SIN failed: {cf_sin_hdr}"
+    )
+
+    cf_sin_pre = resolve_intelligent_location(
+        "2606:4700::6810:89d1",
+        cf_sin_raw,
+        home_pk,
+        rtt_ms=128.0,
+        live_cf_colo="KHI",
+        fiber_km_fn=fiber_fn,
+    )
+    assert "Karachi" not in cf_sin_pre["city"], (
+        f"128ms Cloudflare IP falsely forced to local KHI PoP: {cf_sin_pre}"
+    )
+
+    ms_edge_raw = geoip.lookup("2620:1ec:33::11")
+    ms_edge_res = resolve_intelligent_location(
+        "2620:1ec:33::11",
+        ms_edge_raw,
+        home_pk,
+        rtt_ms=156.0,
+        fiber_km_fn=fiber_fn,
+    )
+    assert ms_edge_res["country_code"] != "KR" and "Edge Edge" not in ms_edge_res["city"], (
+        f"MS Edge fiber-distance matching picked impossible Seoul route or doubled label: {ms_edge_res}"
+    )
+
+    # Akamai Unicast HK server must NOT be overwritten to Johannesburg!
+    akamai_hk_raw = {
+        "city": "Tseung Kwan O", "country": "Hong Kong", "country_code": "HK",
+        "lat": 22.3119, "lng": 114.257, "asn": 20940, "org": "Akamai International B.V.",
+    }
+    akamai_hk_res = resolve_intelligent_location(
+        "2600:1417:8400:1c82::1aca", akamai_hk_raw, home_pk, rtt_ms=230.0, fiber_km_fn=fiber_fn
+    )
+    assert akamai_hk_res["country_code"] == "HK" and not akamai_hk_res["geo_corrected"], (
+        f"Unicast Akamai HK falsely overwritten: {akamai_hk_res}"
+    )
+
+    # Google Cloud Global LB (34.120.108.227) & Anthropic Anycast (2607:6bc0::10) at 45-60ms must NEVER stay in US!
+    for g_ip, g_rtt in [("34.120.108.227", 59.0), ("2607:6bc0::10", 46.0)]:
+        g_res = resolve_intelligent_location(
+            g_ip, geoip.lookup(g_ip), home_pk, rtt_ms=g_rtt, live_cf_colo="KHI", fiber_km_fn=fiber_fn
+        )
+        assert g_res["country_code"] != "US" and g_res["geo_corrected"], (
+            f"Anycast {g_ip} at {g_rtt}ms violated speed of light to US: {g_res}"
+        )
+
+    # Misleading region slug in service hostname (`us-west-2`) on a 135ms London server must be rejected by physics guard!
+    london_nflx = {
+        "city": "London", "country": "United Kingdom", "country_code": "GB",
+        "lat": 51.5074, "lng": -0.1278, "asn": 2906, "org": "Netflix Streaming Services",
+    }
+    nflx_res = resolve_intelligent_location(
+        "2a00:86c0:2043::1",
+        london_nflx,
+        home_pk,
+        domain="website.apiproxy.us-west-2.prod.netflix.net",
+        rtt_ms=135.0,
+        fiber_km_fn=fiber_fn,
+    )
+    assert nflx_res["country_code"] == "GB", f"Misleading hostname beat speed-of-light guard: {nflx_res}"
 
     # 2e. Satellite ISP detection
     assert is_satellite_asn_or_org(14593, "SpaceX Services, Inc.")
@@ -381,17 +465,17 @@ async def test_geocoding_and_live_api(check_live: bool) -> None:
             )
         ).json()
         assert custom["city"] == "Dubai" and custom["country_code"] == "AE"
-        # Restore to auto-detected home so app starts cleanly in intelligent auto-detect mode
+        # Restore user's original home setting cleanly
         await client.post(
             "/api/settings/home",
             json={
-                "city": det["city"],
-                "country": det["country"],
-                "country_code": det["country_code"],
-                "lat": det["lat"],
-                "lng": det["lng"],
-                "auto_detect": True,
-                "detected_method": "ip_auto",
+                "city": orig_home["city"],
+                "country": orig_home["country"],
+                "country_code": orig_home["country_code"],
+                "lat": orig_home["lat"],
+                "lng": orig_home["lng"],
+                "auto_detect": orig_home["auto_detect"],
+                "detected_method": orig_home.get("detected_method", "ip_auto"),
             },
         )
     print("  PASS: All live REST API endpoints verified!")

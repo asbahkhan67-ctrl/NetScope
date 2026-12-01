@@ -832,7 +832,10 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
         let h = 0;
         for (let i = 0; i < f.flow_id.length; i++) h = (h * 33 + f.flow_id.charCodeAt(i)) | 0;
         const throughput = (f.bps_in || 0) + (f.bps_out || 0);
-        const speed = 0.11 + Math.min(0.28, Math.log10(throughput + 100) * 0.042);
+        const speed =
+          throughput < 40
+            ? 0.085
+            : 0.14 + Math.min(0.28, Math.log10(throughput + 100) * 0.048);
 
         result.push({
           flow: f,
@@ -1197,8 +1200,8 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
                   geometry: { type: 'Point', coordinates: outComet.head },
                 });
 
-                // Inbound download packet comet (Server -> Subsea Cable -> Landing Station -> Home)
-                if (arc.flow.bps_in > 250 || arc.flow.bytes_recv > 1024 || isSel) {
+                // Inbound download packet comet when live inbound data is flowing (or flow is selected)
+                if (arc.flow.bps_in > 40 || isSel) {
                   const tIn = (elapsedSec * (arc.speed * 1.15) + arc.phase + 0.5) % 1;
                   const inComet = sampleArcComet2D(arc.pulsePath, tIn, 0.07, true);
                   if (inComet.tailSegments.length > 0) {

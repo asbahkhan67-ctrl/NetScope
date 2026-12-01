@@ -37,6 +37,7 @@ from backend.enrichment.anycast import (
     parse_hostname_location,
     pop_info,
     probe_cloudflare_edge,
+    probe_edge_pop_header,
     resolve_intelligent_location,
 )
 from backend.enrichment.cable_router import SubmarineCableRouter
@@ -89,11 +90,15 @@ class CaptureManager:
         # Live RTT cache: ip -> (rtt_ms or None, timestamp)
         self._rtt_cache: dict[str, tuple[Optional[float], float]] = {}
         self._rtt_pending: set[str] = set()
+        # Live CDN Edge Header PoP cache: ip -> ((pop_code, source_desc) or None, timestamp)
+        self._edge_pop_cache: dict[str, tuple[Optional[tuple[str, str]], float]] = {}
+        self._edge_pop_pending: set[str] = set()
         # Universal penultimate-hop geo verification cache: subnet_key -> (geo_dict or None, timestamp)
         self._hop_geo_cache: dict[str, tuple[Optional[dict[str, Any]], float]] = {}
         self._hop_geo_pending: set[str] = set()
         self._platform = get_platform_name()
         self._last_net_check_ts: float = 0.0
+        self._last_live_tick_ts: float = 0.0
         # Real physical machine coordinates (so RTT physics stays accurate if user pins a nearby city
         # like Mianwali, while never warping servers if user simulates a distant origin like New York!)
         self._physical_coords: Optional[tuple[float, float]] = (
@@ -252,23 +257,37 @@ class CaptureManager:
         for flow in self.flows.values():
             if not self.demo_mode:
                 raw_geo = self.geoip.lookup(flow.remote_ip)
-                rdns_host = flow.cname_chain[0] if flow.cname_chain else flow.domain
+                fb_rec = self.dns_fallback.lookup(flow.remote_ip)
+                rdns_host = (
+                    fb_rec.raw_ptr
+                    if (fb_rec and fb_rec.raw_ptr)
+                    else (
+                        flow.cname_chain[0]
+                        if (flow.cname_chain and flow.domain_source != "tls_cert")
+                        else (flow.domain if flow.domain_source == "rdns" else "")
+                    )
+                )
+                dom_for_geo = flow.domain if flow.domain_source in ("dns", "tls_sni", "os_cache") else ""
                 rtt_entry = self._rtt_cache.get(flow.remote_ip)
                 rtt_val = rtt_entry[0] if rtt_entry else flow.rtt_ms
                 claimed_fiber_rtt = self._claimed_fiber_rtt(raw_geo)
                 hop_entry = self._hop_geo_cache.get(self._subnet_key(flow.remote_ip))
                 verified_hop = hop_entry[0] if hop_entry else None
+                edge_entry = self._edge_pop_cache.get(flow.remote_ip)
+                verified_edge = edge_entry[0] if edge_entry else None
                 geo = resolve_intelligent_location(
                     ip_str=flow.remote_ip,
                     raw_geo=raw_geo,
                     home=self.home,
-                    domain=flow.domain,
+                    domain=dom_for_geo,
                     rdns_host=rdns_host,
                     rtt_ms=rtt_val,
                     live_cf_colo=self.home.cf_colo,
                     physical_coords=self._physical_coords,
                     claimed_fiber_rtt_ms=claimed_fiber_rtt,
                     verified_hop_geo=verified_hop,
+                    verified_edge_pop=verified_edge,
+                    fiber_km_fn=self._fiber_km_from_home,
                 )
                 if geo.get("lat") is not None and geo.get("lng") is not None:
                     flow.lat = float(geo["lat"])
@@ -398,9 +417,11 @@ class CaptureManager:
         self, result: TracerouteResult, hop: Optional[TracerouteHop]
     ) -> None:
         self.active_traces[result.id] = result
-        # Feed measured final-hop RTT back into our live RTT cache for real-time physics validation!
+        # Feed measured final-hop RTT back into our live RTT cache (preferring minimum true propagation RTT!)
         if hop and hop.ip == result.target_ip and hop.rtt_ms is not None and hop.rtt_ms > 0:
-            self._rtt_cache[hop.ip] = (hop.rtt_ms, time.time())
+            prev_rtt = self._rtt_cache.get(hop.ip)
+            best_rtt = min(prev_rtt[0], hop.rtt_ms) if (prev_rtt and prev_rtt[0]) else hop.rtt_ms
+            self._rtt_cache[hop.ip] = (best_rtt, time.time())
         await self.broadcast(
             {
                 "type": "traceroute_update",
@@ -418,6 +439,21 @@ class CaptureManager:
             return str(ipaddress.ip_network(f"{obj}/48", strict=False))
         except ValueError:
             return ip
+
+    def _fiber_km_from_home(self, tlat: float, tlng: float, tcountry: str) -> Optional[float]:
+        """Return real Dijkstra subsea+terrestrial optical fiber distance (km) from home to target."""
+        try:
+            route = self.cable_router.compute_route(
+                round(self.home.lat, 2),
+                round(self.home.lng, 2),
+                self.home.country or "",
+                round(float(tlat), 2),
+                round(float(tlng), 2),
+                tcountry or "",
+            )
+            return float(route.get("fiber_km") or 0.0) or None
+        except Exception:
+            return None
 
     def _claimed_fiber_rtt(self, raw_geo: dict[str, Any]) -> Optional[float]:
         """Compute the real subsea optical fiber RTT floor to DB-IP's claimed destination."""
@@ -438,17 +474,18 @@ class CaptureManager:
         except Exception:
             return None
 
-    async def _icmp_ping_rtt(self, ip: str) -> Optional[float]:
-        """Non-blocking single-packet OS ICMP ping RTT probe (works for UDP & non-443 game servers without Npcap!)."""
+    async def _icmp_ping_rtt(self, ip: str, count: int = 2) -> Optional[float]:
+        """Non-blocking multi-sample OS ICMP ping probe returning minimum propagation RTT."""
         try:
+            n = max(1, min(3, count))
             if self._platform == "windows":
-                cmd = ["ping", "-n", "1", "-w", "1100", ip]
+                cmd = ["ping", "-n", str(n), "-w", "950", ip]
                 kwargs: dict[str, Any] = {
                     "creationflags": getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 }
             else:
                 is_v6 = ":" in ip
-                cmd = ["ping6" if is_v6 else "ping", "-c", "1", "-W", "1", ip]
+                cmd = ["ping6" if is_v6 else "ping", "-c", str(n), "-i", "0.2", "-W", "1", ip]
                 kwargs = {}
 
             proc = await asyncio.create_subprocess_exec(
@@ -457,24 +494,43 @@ class CaptureManager:
                 stderr=asyncio.subprocess.DEVNULL,
                 **kwargs,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.2)
             text = stdout.decode("utf-8", errors="ignore")
-            m = re.search(r"time[=<]\s*(\d+(?:\.\d+)?)\s*ms", text, re.IGNORECASE)
-            if m:
-                return round(float(m.group(1)), 1)
+            samples = [
+                float(m.group(1))
+                for m in re.finditer(r"time[=<]\s*(\d+(?:\.\d+)?)\s*ms", text, re.IGNORECASE)
+            ]
             if re.search(r"time<1ms", text, re.IGNORECASE):
-                return 0.8
+                samples.append(0.8)
+            if samples:
+                return round(min(samples), 1)
         except Exception:
             pass
         return None
+
+    async def _single_tcp_rtt(self, ip: str, tcp_port: int) -> Optional[float]:
+        try:
+            t0 = time.perf_counter()
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, tcp_port), timeout=1.25
+            )
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return ms
+        except Exception:
+            return None
 
     def _schedule_rtt_probe(
         self, ip: str, port: int, proto: str, loop: asyncio.AbstractEventLoop
     ) -> None:
         """
-        Universal Dual-Probe RTT Engine for EVERY application:
-          1. Fast TCP handshake RTT for TCP & QUIC UDP/443 connections
-          2. Automatic non-blocking ICMP ping fallback for UDP game/voice ports or refusing TCP servers!
+        Universal Minimum-RTT Dual-Probe Engine for EVERY application:
+          - Measures fast TCP handshake RTT + 2-packet ICMP minimum RTT so single-packet wireless
+            wake-up spikes never hide speed-of-light GeoIP violations!
         """
         if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
             return
@@ -482,34 +538,32 @@ class CaptureManager:
         cached = self._rtt_cache.get(ip)
         if cached and (now - cached[1]) < 600.0:
             return
-        if ip in self._rtt_pending or len(self._rtt_pending) >= 10:
+        if ip in self._rtt_pending or len(self._rtt_pending) >= 12:
             return
         self._rtt_pending.add(ip)
 
         tcp_port = port if proto == "TCP" else (443 if (proto == "UDP" and port == 443) else 0)
 
         async def _probe() -> None:
-            measured: Optional[float] = None
+            samples: list[float] = []
             try:
                 if tcp_port > 0:
-                    try:
-                        t0 = time.perf_counter()
-                        _, writer = await asyncio.wait_for(
-                            asyncio.open_connection(ip, tcp_port), timeout=1.25
-                        )
-                        measured = round((time.perf_counter() - t0) * 1000.0, 1)
-                        try:
-                            writer.close()
-                            await writer.wait_closed()
-                        except Exception:
-                            pass
-                    except Exception:
-                        measured = None
+                    s1 = await self._single_tcp_rtt(ip, tcp_port)
+                    if s1 is not None:
+                        samples.append(s1)
 
-                # Universal ICMP ping fallback (catches UDP game servers, custom game TCP ports, voice servers!)
-                if measured is None:
-                    measured = await self._icmp_ping_rtt(ip)
+                # Always run 2-sample ICMP min when TCP was unavailable OR > 50ms (eliminates cold-socket jitter!)
+                if not samples or min(samples) > 50.0:
+                    icmp_min = await self._icmp_ping_rtt(ip, count=2)
+                    if icmp_min is not None:
+                        samples.append(icmp_min)
+                    elif tcp_port > 0 and len(samples) == 1:
+                        # Server blocks ICMP: take a 2nd warm TCP sample to filter wireless jitter
+                        s2 = await self._single_tcp_rtt(ip, tcp_port)
+                        if s2 is not None:
+                            samples.append(s2)
 
+                measured = round(min(samples), 1) if samples else None
                 self._rtt_cache[ip] = (measured, time.time())
             except Exception:
                 self._rtt_cache[ip] = (None, time.time())
@@ -517,6 +571,40 @@ class CaptureManager:
                 self._rtt_pending.discard(ip)
 
         loop.create_task(_probe())
+
+    def _schedule_edge_pop_probe(
+        self,
+        ip: str,
+        port: int,
+        domain: str,
+        provider: Optional[str],
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """
+        Verify exact serving CDN/Anycast Edge IATA PoP via HTTP/HTTPS response headers
+        (`CF-RAY`, `/cdn-cgi/trace`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`).
+        """
+        if port not in (80, 443, 8080, 8443) or not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+            return
+        now = time.time()
+        cached = self._edge_pop_cache.get(ip)
+        if cached and (now - cached[1]) < 1800.0:
+            return
+        if ip in self._edge_pop_pending or len(self._edge_pop_pending) >= 6:
+            return
+        self._edge_pop_pending.add(ip)
+
+        async def _run_edge() -> None:
+            hit: Optional[tuple[str, str]] = None
+            try:
+                hit = await probe_edge_pop_header(ip, port=port, domain=domain, provider=provider)
+            except Exception:
+                hit = None
+            finally:
+                self._edge_pop_cache[ip] = (hit, time.time())
+                self._edge_pop_pending.discard(ip)
+
+        loop.create_task(_run_edge())
 
     def _schedule_hop_geo_probe(
         self,
@@ -785,13 +873,18 @@ class CaptureManager:
                     )
 
         sys_bps_in, sys_bps_out = self.poller.sample_system_bandwidth()
+        dt_live = (
+            max(0.05, min(2.5, now - self._last_live_tick_ts))
+            if self._last_live_tick_ts > 0.0
+            else 0.5
+        )
+        self._last_live_tick_ts = now
 
         added: list[ConnectionFlow] = []
         updated: list[ConnectionFlow] = []
         active_ids: set[str] = set()
         lan_count = 0
 
-        # Count established public flows so Standard Mode can smoothly distribute live host bandwidth
         public_samples = []
         for s in raw_samples:
             if is_local_or_private(s.remote_ip) or is_local_ipv6_lan(s.remote_ip):
@@ -800,7 +893,25 @@ class CaptureManager:
             public_samples.append(s)
 
         self.lan_skipped_count = lan_count
-        active_public_n = max(1, len(public_samples))
+
+        # In Standard Mode (without Scapy per-socket packet counters), sample per-PID OS I/O deltas
+        # so bandwidth is attributed ONLY to processes actively doing I/O instead of idle sockets!
+        pid_io_deltas: dict[int, int] = {}
+        pid_flow_counts: dict[int, int] = {}
+        eligible_flows_n = 0
+        if not self.sniffer.active and public_samples:
+            eligible_pids: set[int] = set()
+            for s in public_samples:
+                if s.status in ("ESTABLISHED", "ACTIVE", "CONNECTED"):
+                    eligible_flows_n += 1
+                    if s.pid > 0:
+                        eligible_pids.add(s.pid)
+                        pid_flow_counts[s.pid] = pid_flow_counts.get(s.pid, 0) + 1
+            if eligible_pids:
+                pid_io_deltas = await loop.run_in_executor(
+                    None, self.poller.sample_pid_io_deltas, eligible_pids
+                )
+        total_pid_io = sum(pid_io_deltas.values())
 
         for s in public_samples:
             raw_geo = self.geoip.lookup(s.remote_ip)
@@ -809,26 +920,33 @@ class CaptureManager:
 
             active_ids.add(s.flow_id)
 
-            # Layer 7 Domain resolution priority: Scapy live DNS/SNI -> OS DNS cache -> Async PTR -> ASN org
+            # Layer 7 Domain resolution priority:
+            # Scapy live DNS/SNI -> OS DNS cache -> TLS Peer Cert SAN/CN -> Async PTR -> ASN org
             domain = ""
             cnames: list[str] = []
             domain_source = "unknown"
+            raw_ptr_host = ""
 
             scapy_rec = self.sniffer.lookup_domain(s.remote_ip)
+            fb_rec = self.dns_fallback.lookup(s.remote_ip)
+            if fb_rec and fb_rec.raw_ptr:
+                raw_ptr_host = fb_rec.raw_ptr
+
             if scapy_rec:
                 domain = scapy_rec.domain
                 cnames = scapy_rec.cname_chain
                 domain_source = scapy_rec.source  # "dns" or "tls_sni"
-            else:
-                fb_rec = self.dns_fallback.lookup(s.remote_ip)
-                if fb_rec:
-                    domain = fb_rec.domain
-                    cnames = fb_rec.cname_chain
-                    domain_source = fb_rec.source  # "os_cache" or "rdns"
-                else:
-                    self.dns_fallback.schedule_rdns(s.remote_ip, loop)
+            elif fb_rec:
+                domain = fb_rec.domain
+                cnames = fb_rec.cname_chain
+                domain_source = fb_rec.source  # "os_cache", "tls_cert", or "rdns"
 
-            # Universal RTT measurement for EVERY app (TCP + UDP, all ports via TCP + ICMP ping fallback!)
+            # Always schedule background PTR (for router IATA codes) and TLS Cert SAN inspection if needed
+            self.dns_fallback.schedule_rdns(s.remote_ip, loop)
+            if not scapy_rec and s.protocol == "TCP":
+                self.dns_fallback.schedule_tls_cert(s.remote_ip, s.remote_port, loop)
+
+            # Universal Minimum-RTT measurement for EVERY app (TCP + UDP)
             rtt_entry = self._rtt_cache.get(s.remote_ip)
             rtt_ms = rtt_entry[0] if rtt_entry else None
             if rtt_entry is None:
@@ -838,20 +956,41 @@ class CaptureManager:
             sub_key = self._subnet_key(s.remote_ip)
             hop_entry = self._hop_geo_cache.get(sub_key)
             verified_hop = hop_entry[0] if hop_entry else None
+            edge_entry = self._edge_pop_cache.get(s.remote_ip)
+            verified_edge = edge_entry[0] if edge_entry else None
 
-            rdns_host = cnames[0] if cnames else domain
+            rdns_host = (
+                raw_ptr_host
+                if raw_ptr_host
+                else (cnames[0] if (cnames and domain_source != "tls_cert") else (domain if domain_source == "rdns" else ""))
+            )
+            dom_for_geo = domain if domain_source in ("dns", "tls_sni", "os_cache") else ""
+
             geo = resolve_intelligent_location(
                 ip_str=s.remote_ip,
                 raw_geo=raw_geo,
                 home=self.home,
-                domain=domain,
+                domain=dom_for_geo,
                 rdns_host=rdns_host,
                 rtt_ms=rtt_ms,
                 live_cf_colo=self.home.cf_colo,
                 physical_coords=self._physical_coords,
                 claimed_fiber_rtt_ms=claimed_fiber_rtt,
                 verified_hop_geo=verified_hop,
+                verified_edge_pop=verified_edge,
+                fiber_km_fn=self._fiber_km_from_home,
             )
+
+            # Verify exact serving PoP via HTTP/HTTPS edge headers (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`)
+            if edge_entry is None and s.remote_port in (80, 443, 8080, 8443):
+                prov = detect_anycast_provider(
+                    s.remote_ip,
+                    asn=int(raw_geo.get("asn") or 0),
+                    org_name=str(raw_geo.get("org") or ""),
+                    domain=domain,
+                )
+                if prov or geo.get("geo_confidence") == "rtt_physics":
+                    self._schedule_edge_pop_probe(s.remote_ip, s.remote_port, domain, prov, loop)
 
             # If live RTT violated the real subsea fiber floor and we haven't traced this /24 yet,
             # launch a lightweight background penultimate-hop check for ground-truth city verification!
@@ -872,7 +1011,7 @@ class CaptureManager:
 
             cls = self.classifier.classify(
                 domain=domain,
-                cname_chain=cnames,
+                cname_chain=cnames if domain_source != "tls_cert" else None,
                 asn=asn,
                 org_name=org_name,
             )
@@ -894,14 +1033,23 @@ class CaptureManager:
                     bps_out, bps_in = 0.0, 0.0
                 self._prev_bytes[s.flow_id] = (b_sent, b_recv, now)
             else:
-                # Standard Mode: distribute live host interface throughput across active flows
-                share_in = sys_bps_in / active_public_n
-                share_out = sys_bps_out / active_public_n
-                dt_est = 0.5
-                b_sent = (existing.bytes_sent if existing else 0) + int(share_out * dt_est)
-                b_recv = (existing.bytes_recv if existing else 0) + int(share_in * dt_est)
-                p_sent = (existing.packets_sent if existing else 0) + (1 if share_out > 60 else 0)
-                p_recv = (existing.packets_recv if existing else 0) + (1 if share_in > 60 else 0)
+                # Standard Mode: weight live host interface throughput by per-PID OS I/O activity
+                is_transfer_state = s.status in ("ESTABLISHED", "ACTIVE", "CONNECTED")
+                if not is_transfer_state or (sys_bps_in + sys_bps_out) < 1.0:
+                    share_weight = 0.0
+                elif total_pid_io > 0:
+                    p_io = pid_io_deltas.get(s.pid, 0)
+                    p_cnt = max(1, pid_flow_counts.get(s.pid, 1))
+                    share_weight = (p_io / total_pid_io) / p_cnt if p_io > 0 else 0.0
+                else:
+                    share_weight = 1.0 / max(1, eligible_flows_n)
+
+                share_in = sys_bps_in * share_weight
+                share_out = sys_bps_out * share_weight
+                b_sent = (existing.bytes_sent if existing else 0) + int(share_out * dt_live)
+                b_recv = (existing.bytes_recv if existing else 0) + int(share_in * dt_live)
+                p_sent = (existing.packets_sent if existing else 0) + (1 if share_out > 80 else 0)
+                p_recv = (existing.packets_recv if existing else 0) + (1 if share_in > 80 else 0)
                 bps_out = round(share_out, 1)
                 bps_in = round(share_in, 1)
 

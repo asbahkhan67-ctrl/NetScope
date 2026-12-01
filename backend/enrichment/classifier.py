@@ -63,6 +63,10 @@ BUILTIN_TRACKERS: dict[str, tuple[str, str]] = {
     "newrelic.com": ("Analytics", "New Relic"),
     "nr-data.net": ("Analytics", "New Relic"),
     "datadoghq.com": ("Analytics", "Datadog"),
+    "hs-analytics.net": ("Analytics", "HubSpot"),
+    "hsadspixel.net": ("Advertising", "HubSpot"),
+    "hs-scripts.com": ("Analytics", "HubSpot"),
+    "hscollectedforms.net": ("Analytics", "HubSpot"),
     "bing.com": ("Normal", ""),
     "bat.bing.com": ("Advertising", "Microsoft Ads"),
 }

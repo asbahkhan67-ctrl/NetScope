@@ -6,7 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 CategoryType = Literal["normal", "cdn", "tracker"]
-DomainSourceType = Literal["dns", "tls_sni", "os_cache", "rdns", "asn", "unknown"]
+DomainSourceType = Literal["dns", "tls_sni", "tls_cert", "os_cache", "rdns", "asn", "unknown"]
 AppCategoryType = Literal[
     "Games",
     "Browsers",
@@ -17,6 +17,7 @@ AppCategoryType = Literal[
     "Other",
 ]
 GeoConfidenceType = Literal[
+    "verified_edge",
     "verified_hop",
     "verified_rdns",
     "anycast_edge",

@@ -1,5 +1,12 @@
 export type CategoryType = 'normal' | 'cdn' | 'tracker';
-export type DomainSourceType = 'dns' | 'tls_sni' | 'os_cache' | 'rdns' | 'asn' | 'unknown';
+export type DomainSourceType =
+  | 'dns'
+  | 'tls_sni'
+  | 'tls_cert'
+  | 'os_cache'
+  | 'rdns'
+  | 'asn'
+  | 'unknown';
 export type AppCategoryType =
   | 'Games'
   | 'Browsers'
@@ -9,6 +16,7 @@ export type AppCategoryType =
   | 'System'
   | 'Other';
 export type GeoConfidenceType =
+  | 'verified_edge'
   | 'verified_hop'
   | 'verified_rdns'
   | 'anycast_edge'
