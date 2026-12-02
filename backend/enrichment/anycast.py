@@ -869,26 +869,6 @@ def resolve_intelligent_location(
                 out["geo_note"] = f"Verified via DNS/router code ({code}) · DB-IP listed {orig_label}"
             return out
 
-    # 1.5. Universal Background Transit-Router Hop Verification
-    if rtt_valid_for_home and verified_hop_geo and verified_hop_geo.get("lat") is not None:
-        h_city = str(verified_hop_geo.get("city") or "Unknown")
-        h_country = str(verified_hop_geo.get("country") or "Unknown")
-        h_cc = str(verified_hop_geo.get("country_code") or "XX")
-        h_lat = float(verified_hop_geo["lat"])
-        h_lng = float(verified_hop_geo["lng"])
-        hop_src = str(verified_hop_geo.get("source") or "transit router")
-        rtt_part = f" · {rtt_ms:.0f}ms RTT" if (rtt_ms is not None and rtt_ms > 0) else ""
-        out["city"] = f"{h_city} (Verified Route)"
-        out["country"] = h_country
-        out["country_code"] = h_cc
-        out["lat"] = round(h_lat, 4)
-        out["lng"] = round(h_lng, 4)
-        out["is_anycast"] = True
-        out["geo_corrected"] = True
-        out["geo_confidence"] = "verified_hop"
-        out["geo_note"] = f"Verified via live {hop_src}{rtt_part} · DB-IP listed {orig_label}"
-        return out
-
     # 2. Global BGP Anycast Network Resolution
     if provider:
         out["is_anycast"] = True
@@ -997,6 +977,30 @@ def resolve_intelligent_location(
             else direct_floor
         )
         if claimed_km > 1800.0 and rtt_ms < fiber_floor:
+            # First prefer a real measured penultimate transit router city when physically valid!
+            if verified_hop_geo and verified_hop_geo.get("lat") is not None:
+                h_lat = float(verified_hop_geo["lat"])
+                h_lng = float(verified_hop_geo["lng"])
+                h_dist = haversine_km(home.lat, home.lng, h_lat, h_lng)
+                if h_dist <= max(700.0, rtt_ms * 95.0):
+                    h_city = str(verified_hop_geo.get("city") or "Unknown")
+                    h_country = str(verified_hop_geo.get("country") or "Unknown")
+                    h_cc = str(verified_hop_geo.get("country_code") or "XX")
+                    hop_src = str(verified_hop_geo.get("source") or "transit router")
+                    out["city"] = f"{h_city} (Verified Route)"
+                    out["country"] = h_country
+                    out["country_code"] = h_cc
+                    out["lat"] = round(h_lat, 4)
+                    out["lng"] = round(h_lng, 4)
+                    out["is_anycast"] = True
+                    out["geo_corrected"] = True
+                    out["geo_confidence"] = "verified_hop"
+                    out["geo_note"] = (
+                        f"RTT {rtt_ms:.0f}ms < {fiber_floor:.0f}ms limit for {orig_label} · "
+                        f"verified via live {hop_src}"
+                    )
+                    return out
+
             max_phys_km = max(600.0, rtt_ms * 98.0)
             target_est_km = max(140.0, (rtt_ms - 24.0) * 42.0)
             target_est_fiber_km = max(200.0, (rtt_ms - 22.0) * 68.0)

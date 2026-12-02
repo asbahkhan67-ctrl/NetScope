@@ -17,6 +17,35 @@ from typing import Any
 from backend.config import CABLES_DIR
 from backend.enrichment.geoip import haversine_km
 
+# Real-world Submarine Cable Consortium Ownership / Operator Mapping by Carrier ASN.
+# When live parallel traceroute hops traverse a carrier ASN, Dijkstra strongly prefers
+# the real submarine cables operated by that carrier!
+CARRIER_ASN_CABLES: dict[int, tuple[str, tuple[str, ...]]] = {
+    38193: ("Transworld Associates", ("tw1", "transworld", "seamewe-5", "sea-me-we 5", "2africa", "seamewe-6", "sea-me-we 6")),
+    17557: ("PTCL / PIE Pakistan", ("seamewe-4", "sea-me-we 4", "imewe", "aae-1", "seamewe-3", "sea-me-we 3", "peace", "2africa")),
+    132199: ("Cybernet Pakistan", ("peace",)),
+    8966: ("Etisalat / e& UAE", ("tw1", "imewe", "seamewe-4", "sea-me-we 4", "seamewe-5", "sea-me-we 5", "2africa", "flag", "falcon")),
+    15802: ("du Telecom UAE", ("aae-1", "eig", "falcon", "seamewe-5", "sea-me-we 5")),
+    8529: ("Omantel", ("tw1", "eig", "aae-1", "blue", "2africa", "seamewe-5", "sea-me-we 5")),
+    28885: ("Omantel", ("tw1", "eig", "aae-1", "blue", "2africa", "seamewe-5", "sea-me-we 5")),
+    6453: ("Tata Communications", ("tgn", "seamewe-4", "sea-me-we 4", "imewe")),
+    9498: ("Bharti Airtel", ("i2i", "imewe", "seamewe-4", "sea-me-we 4", "eig", "2africa", "seamewe-6", "sea-me-we 6")),
+    15169: ("Google Fiber/Subsea", ("blue", "raman", "equiano", "grace hopper", "dunant", "curie", "echo", "havfrue", "indigo", "faster", "unity")),
+    8075: ("Microsoft Subsea", ("marea", "aec-1", "aec-2", "jupiter", "amitie", "hibernia")),
+    32934: ("Meta Subsea", ("2africa", "marea", "amitie", "bifrost", "echo", "havfrue", "apg")),
+    6762: ("Sparkle / Seabone", ("bluemed", "blue", "seamewe-5", "sea-me-we 5", "imewe", "mednautilus")),
+    3491: ("PCCW Global", ("aae-1", "peace", "flag", "fea", "reach", "apg")),
+    2914: ("NTT Communications", ("jupiter", "pc-1", "ase", "apg", "asia submarine")),
+    1299: ("Arelion / Telia", ("apollo", "dunant", "grace hopper", "yellow", "ac-2", "havfrue")),
+    3356: ("Lumen / Level3", ("apollo", "yellow", "ac-2", "atlantic crossing", "south american crossing")),
+    7473: ("Singtel", ("seamewe-5", "sea-me-we 5", "seamewe-6", "sea-me-we 6", "sjc", "indigo", "i2i")),
+    4134: ("China Telecom", ("peace", "aae-1", "seamewe-5", "sea-me-we 5", "apg", "ncp")),
+    4809: ("China Telecom CN2", ("peace", "aae-1", "seamewe-5", "sea-me-we 5", "apg", "ncp")),
+    4837: ("China Unicom", ("peace", "aae-1", "seamewe-5", "sea-me-we 5", "apg", "ncp")),
+    5511: ("Orange Marine", ("seamewe-5", "sea-me-we 5", "imewe", "dunant", "amitie", "2africa", "peace")),
+    1273: ("Vodafone Carrier", ("2africa", "eig", "apollo", "havfrue", "seamewe")),
+}
+
 # Grid resolution for welding cable endpoints & antimeridian (+/-180 deg) splits
 CELL_DEG = 0.25
 GX_MOD = int(round(360.0 / CELL_DEG))
@@ -254,6 +283,23 @@ class SubmarineCableRouter:
             return within
         return all_scored[:30]
 
+    @staticmethod
+    def _preferred_cable_tokens(transit_asns: tuple[int, ...]) -> tuple[list[str], dict[str, str]]:
+        """Return (cable_tokens, token->carrier_label) for measured transit carrier ASNs."""
+        tokens: list[str] = []
+        tok_owner: dict[str, str] = {}
+        for asn in transit_asns:
+            entry = CARRIER_ASN_CABLES.get(int(asn))
+            if not entry:
+                continue
+            owner_name, c_toks = entry
+            label = f"{owner_name} (AS{asn})"
+            for t in c_toks:
+                if t not in tok_owner:
+                    tokens.append(t)
+                    tok_owner[t] = label
+        return tokens, tok_owner
+
     @lru_cache(maxsize=4096)
     def compute_route(
         self,
@@ -263,6 +309,7 @@ class SubmarineCableRouter:
         target_lat: float,
         target_lng: float,
         target_country: str,
+        transit_asns: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         direct_km = haversine_km(home_lat, home_lng, target_lat, target_lng)
         fallback = {
@@ -275,6 +322,9 @@ class SubmarineCableRouter:
             "terrestrial_legs": [[[round(home_lng, 4), round(home_lat, 4)], [round(target_lng, 4), round(target_lat, 4)]]],
             "subsea_coords": [],
             "full_path": [[round(home_lng, 4), round(home_lat, 4)], [round(target_lng, 4), round(target_lat, 4)]],
+            "carrier_matched": False,
+            "matched_carriers": [],
+            "hop_anchored": False,
         }
 
         if not self.ready or direct_km < 120.0:
@@ -306,6 +356,8 @@ class SubmarineCableRouter:
         if not dst_weights:
             return fallback
 
+        pref_tokens, tok_owner = self._preferred_cable_tokens(transit_asns)
+
         dist_map: dict[int, float] = {}
         prev: dict[int, tuple[int, str, str, list[list[float]]]] = {}
         pq: list[tuple[float, int]] = []
@@ -331,9 +383,15 @@ class SubmarineCableRouter:
                     best_end = u
             prev_cname = prev[u][2] if u in prev else None
             for v, w, kind, cname, pts in self.adj.get(u, ()):
+                eff_w = w
+                if kind == "subsea" and pref_tokens:
+                    cn_low = cname.lower()
+                    if any(tok in cn_low for tok in pref_tokens):
+                        # Measured transit carrier owns/operates this real submarine cable!
+                        eff_w = w * 0.68
                 # Mild penalty for hopping between different cables keeps routes on a real continuous trunk
                 switch_pen = 0.0 if (prev_cname is None or prev_cname == cname) else 150.0
-                nc = cost + w + switch_pen
+                nc = cost + eff_w + switch_pen
                 if nc < dist_map.get(v, 1e18):
                     dist_map[v] = nc
                     prev[v] = (u, kind, cname, pts)
@@ -420,6 +478,16 @@ class SubmarineCableRouter:
         # Speed of light in silica optical fiber is ~200,000 km/s => round-trip floor = km / 100 ms
         min_rtt_ms = round(physical_km / 100.0, 1)
 
+        matched_carriers: list[str] = []
+        if pref_tokens:
+            for cname in cables_used:
+                cn_low = cname.lower()
+                for tok in pref_tokens:
+                    if tok in cn_low:
+                        owner = tok_owner[tok]
+                        if owner not in matched_carriers:
+                            matched_carriers.append(owner)
+
         return {
             "route_type": "subsea",
             "direct_km": direct_km,
@@ -430,4 +498,113 @@ class SubmarineCableRouter:
             "terrestrial_legs": terrestrial_legs,
             "subsea_coords": subsea_polylines,
             "full_path": _simplify_coords(full_raw, max_pts=96),
+            "carrier_matched": bool(matched_carriers),
+            "matched_carriers": matched_carriers[:4],
+            "hop_anchored": False,
+        }
+
+    def compute_hop_anchored_route(
+        self,
+        home_lat: float,
+        home_lng: float,
+        home_country: str,
+        target_lat: float,
+        target_lng: float,
+        target_country: str,
+        waypoints: list[tuple[float, float, str]] | None = None,
+        transit_asns: tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """
+        Stitch real measured intermediate transit cities (`waypoints`) leg-by-leg with
+        carrier-ASN-matched submarine cables so the plotted path follows every measured router city!
+        """
+        asn_key = tuple(sorted(set(int(a) for a in transit_asns if a)))
+        if not waypoints:
+            return self.compute_route(
+                round(home_lat, 2),
+                round(home_lng, 2),
+                home_country,
+                round(target_lat, 2),
+                round(target_lng, 2),
+                target_country,
+                asn_key,
+            )
+
+        # Keep clean monotonic intermediate stops (skip waypoints that backtrack wildly or sit on endpoints)
+        direct_total = haversine_km(home_lat, home_lng, target_lat, target_lng)
+        clean_wps: list[tuple[float, float, str]] = []
+        cur_lat, cur_lng = home_lat, home_lng
+        for wlat, wlng, wcountry in waypoints:
+            if haversine_km(cur_lat, cur_lng, wlat, wlng) < 55.0:
+                continue
+            if haversine_km(wlat, wlng, target_lat, target_lng) < 55.0:
+                continue
+            # Reject extreme reverse detours (> 1.85x total route span + 1800 km)
+            via_dist = haversine_km(home_lat, home_lng, wlat, wlng) + haversine_km(wlat, wlng, target_lat, target_lng)
+            if direct_total > 400.0 and via_dist > max(direct_total * 1.85 + 1800.0, 4500.0):
+                continue
+            clean_wps.append((round(float(wlat), 2), round(float(wlng), 2), str(wcountry or "")))
+            cur_lat, cur_lng = wlat, wlng
+            if len(clean_wps) >= 5:
+                break
+
+        if not clean_wps:
+            return self.compute_route(
+                round(home_lat, 2),
+                round(home_lng, 2),
+                home_country,
+                round(target_lat, 2),
+                round(target_lng, 2),
+                target_country,
+                asn_key,
+            )
+
+        chain = (
+            [(round(home_lat, 2), round(home_lng, 2), home_country)]
+            + clean_wps
+            + [(round(target_lat, 2), round(target_lng, 2), target_country)]
+        )
+
+        all_cables: list[str] = []
+        all_stations: list[str] = []
+        all_terr: list[list[list[float]]] = []
+        all_subsea: list[list[list[float]]] = []
+        all_full: list[list[float]] = []
+        all_carriers: list[str] = []
+        total_fiber = 0.0
+        any_subsea = False
+
+        for (lat1, lng1, c1), (lat2, lng2, c2) in zip(chain, chain[1:]):
+            seg = self.compute_route(lat1, lng1, c1, lat2, lng2, c2, asn_key)
+            if seg["route_type"] == "subsea":
+                any_subsea = True
+            total_fiber += float(seg.get("fiber_km") or 0.0)
+            for c in seg.get("cables") or []:
+                if not all_cables or all_cables[-1] != c:
+                    all_cables.append(c)
+            for st in seg.get("landing_stations") or []:
+                if not all_stations or all_stations[-1] != st:
+                    all_stations.append(st)
+            for mc in seg.get("matched_carriers") or []:
+                if mc not in all_carriers:
+                    all_carriers.append(mc)
+            all_terr.extend(seg.get("terrestrial_legs") or [])
+            all_subsea.extend(seg.get("subsea_coords") or [])
+            for pt in seg.get("full_path") or []:
+                if not all_full or abs(all_full[-1][0] - pt[0]) > 1e-4 or abs(all_full[-1][1] - pt[1]) > 1e-4:
+                    all_full.append(pt)
+
+        return {
+            "route_type": "subsea" if any_subsea else "terrestrial",
+            "direct_km": direct_total,
+            "fiber_km": round(total_fiber, 1),
+            "min_fiber_rtt_ms": round(total_fiber / 100.0, 1),
+            "cables": all_cables[:8],
+            "landing_stations": all_stations[:10],
+            "terrestrial_legs": all_terr,
+            "subsea_coords": all_subsea,
+            "full_path": _simplify_coords(all_full, max_pts=110),
+            "carrier_matched": bool(all_carriers),
+            "matched_carriers": all_carriers[:4],
+            "hop_anchored": True,
         }

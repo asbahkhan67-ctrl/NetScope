@@ -38,7 +38,26 @@ class HomeLocation(BaseModel):
     asn: int = 0
     cf_colo: str = ""
     is_satellite_isp: bool = False
-    detected_method: str = "ip_auto"
+    detected_method: str = "ip_auto"  # device_gps | os_wifi | ip_auto | map_pick | manual
+    accuracy_m: Optional[float] = None
+    location_source: str = ""
+
+
+class FlowHopSummary(BaseModel):
+    ttl: int
+    ip: str = ""
+    hostname: str = ""
+    rtt_ms: Optional[float] = None
+    asn: int = 0
+    org_name: str = ""
+    city: str = ""
+    country: str = ""
+    country_code: str = ""
+    lat: float = 0.0
+    lng: float = 0.0
+    is_private: bool = False
+    is_satellite: bool = False
+    verified_by: str = "geoip"  # rdns | geoip | home | carrier_core | target
 
 
 class ConnectionFlow(BaseModel):
@@ -87,6 +106,11 @@ class ConnectionFlow(BaseModel):
     geo_confidence: GeoConfidenceType = "geoip"
     raw_geo_location: str = ""
     transport_medium: str = "subsea_fiber"  # subsea_fiber | terrestrial_fiber | satellite | anycast_edge
+    transport_evidence: str = ""
+    trace_verified: bool = False
+    transit_asns: list[int] = Field(default_factory=list)
+    transit_orgs: list[str] = Field(default_factory=list)
+    route_hops: list[FlowHopSummary] = Field(default_factory=list)
 
 
 class TracerouteHop(BaseModel):

@@ -106,7 +106,18 @@ def test_submarine_cable_router() -> None:
     for label, hlat, hlng, hc, tlat, tlng, tc in global_pairs:
         r = router.compute_route(hlat, hlng, hc, tlat, tlng, tc)
         assert r["route_type"] == "subsea" and len(r["cables"]) >= 1, f"{label} failed subsea routing"
-    print("  PASS: All 22 submarine cable routes verified with BU welding, Marseille hub & zero artifacts!")
+
+    # 1f. Carrier-ASN Cable Matching (AS38193 Transworld Associates -> TW1 / SEA-ME-WE 5 / 2Africa!)
+    r_twa = router.compute_hop_anchored_route(
+        32.58, 71.54, "Pakistan",
+        25.20, 55.27, "United Arab Emirates",
+        waypoints=[(33.68, 73.05, "Pakistan"), (24.86, 67.00, "Pakistan")],
+        transit_asns=(59257, 38193),
+    )
+    assert r_twa["route_type"] == "subsea" and r_twa["hop_anchored"] is True, f"Hop-anchored route failed: {r_twa}"
+    assert r_twa["carrier_matched"] is True, f"Carrier AS38193 cable match failed: {r_twa['cables']}"
+    assert any("Transworld" in c for c in r_twa["matched_carriers"]), f"Missing Transworld carrier label: {r_twa}"
+    print("  PASS: All 22 submarine cable routes + Carrier-ASN & hop-anchored routing verified!")
 
 
 def test_anycast_rdns_and_physics() -> None:

@@ -8,11 +8,25 @@ import type {
 
 export function cableRouteKey(
   home: HomeLocation,
-  flow: { lat: number; lng: number; country?: string },
+  flow: {
+    lat: number;
+    lng: number;
+    country?: string;
+    route_hops?: { lat: number; lng: number }[];
+    transit_asns?: number[];
+  },
 ): string {
   const hc = (home.country || '').trim().toLowerCase();
   const fc = (flow.country || '').trim().toLowerCase();
-  return `${home.lat.toFixed(2)},${home.lng.toFixed(2)},${hc}->${flow.lat.toFixed(2)},${flow.lng.toFixed(2)},${fc}`;
+  const wpSig =
+    flow.route_hops && flow.route_hops.length > 0
+      ? flow.route_hops.map((h) => `${h.lat.toFixed(1)},${h.lng.toFixed(1)}`).join(';')
+      : '';
+  const asnSig =
+    flow.transit_asns && flow.transit_asns.length > 0
+      ? [...flow.transit_asns].sort((a, b) => a - b).slice(0, 6).join(',')
+      : '';
+  return `${home.lat.toFixed(2)},${home.lng.toFixed(2)},${hc}->${flow.lat.toFixed(2)},${flow.lng.toFixed(2)},${fc}|${wpSig}|${asnSig}`;
 }
 
 /**
@@ -38,14 +52,31 @@ export function useCableRoutes(
   useEffect(() => {
     if (flows.length === 0) return;
 
-    const missing: { key: string; lat: number; lng: number; country: string }[] = [];
+    const missing: {
+      key: string;
+      lat: number;
+      lng: number;
+      country: string;
+      waypoints: [number, number, string][];
+      transit_asns: number[];
+    }[] = [];
     const seenBatch = new Set<string>();
 
     for (const f of flows) {
       const key = cableRouteKey(home, f);
       if (requestedRef.current.has(key) || seenBatch.has(key)) continue;
       seenBatch.add(key);
-      missing.push({ key, lat: f.lat, lng: f.lng, country: f.country || '' });
+      const waypoints: [number, number, string][] = (f.route_hops || [])
+        .slice(0, 5)
+        .map((h) => [h.lat, h.lng, h.country || '']);
+      missing.push({
+        key,
+        lat: f.lat,
+        lng: f.lng,
+        country: f.country || '',
+        waypoints,
+        transit_asns: f.transit_asns || [],
+      });
     }
 
     if (missing.length === 0) return;

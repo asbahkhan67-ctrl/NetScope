@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CablesPayload,
   ConnectionFlow,
+  DeviceLocationResult,
   EngineStatus,
   GroundStation,
   HomeLocation,
@@ -402,6 +403,71 @@ export function useNetScope() {
     return null;
   }, []);
 
+  const detectDeviceLocation = useCallback(async (): Promise<DeviceLocationResult | null> => {
+    // 1. Try browser / WebView2 Geolocation API first (same GPS/Wi-Fi API Google Maps uses!)
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      const browserPos = await new Promise<GeolocationPosition | null>((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => resolve(pos),
+          () => resolve(null),
+          { enableHighAccuracy: true, timeout: 6000, maximumAge: 60000 },
+        );
+      });
+      if (browserPos && browserPos.coords.accuracy <= 5000) {
+        const { latitude, longitude, accuracy } = browserPos.coords;
+        try {
+          const revRes = await fetch(
+            `/api/geocode/reverse?lat=${encodeURIComponent(latitude.toFixed(5))}&lng=${encodeURIComponent(longitude.toFixed(5))}`,
+          );
+          const geo = revRes.ok
+            ? await revRes.json()
+            : { city: 'Current Location', country: 'Unknown', country_code: 'XX' };
+          const saveRes = await fetch('/api/settings/home', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              city: geo.city || 'Current Location',
+              country: geo.country || 'Unknown',
+              country_code: geo.country_code || 'XX',
+              lat: Number(latitude.toFixed(4)),
+              lng: Number(longitude.toFixed(4)),
+              auto_detect: true,
+              detected_method: 'device_gps',
+              accuracy_m: Math.round(accuracy),
+              location_source: 'Device GPS/Wi-Fi',
+            }),
+          });
+          if (saveRes.ok) {
+            const updated: HomeLocation = await saveRes.json();
+            setHome(updated);
+            return {
+              precise: true,
+              source: 'Device GPS/Wi-Fi',
+              accuracy_m: Math.round(accuracy),
+              message: `Exact device location detected (±${Math.round(accuracy)} m via GPS/Wi-Fi)`,
+              home: updated,
+            };
+          }
+        } catch {
+          // fall through to Windows native Geolocator
+        }
+      }
+    }
+
+    // 2. Fallback to backend Windows WinRT Location Service (`Windows.Devices.Geolocation.Geolocator`) + ISP check
+    try {
+      const res = await fetch('/api/settings/home/device-location', { method: 'POST' });
+      if (res.ok) {
+        const data: DeviceLocationResult = await res.json();
+        if (data.home) setHome(data.home);
+        return data;
+      }
+    } catch {
+      // ignore offline transient
+    }
+    return null;
+  }, []);
+
   const setHomeByCoordinates = useCallback(
     async (lat: number, lng: number): Promise<HomeLocation | null> => {
       try {
@@ -472,6 +538,7 @@ export function useNetScope() {
     deleteSession,
     updateHomeLocation,
     autoDetectHome,
+    detectDeviceLocation,
     setHomeByCoordinates,
     refreshSessions: fetchSessions,
   };

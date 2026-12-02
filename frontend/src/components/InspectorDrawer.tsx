@@ -512,18 +512,89 @@ export function InspectorDrawer({
                         )}
 
                         <span className="text-slate-400">Transport</span>
-                        <span className="text-slate-200 flex items-center gap-1">
-                          <Wifi className="w-3 h-3 text-sky-400 shrink-0" />
-                          {selectedFlow.transport_medium === 'satellite'
-                            ? 'Wi-Fi/LAN → Satellite Uplink'
-                            : selectedFlow.transport_medium === 'terrestrial_fiber'
-                              ? 'Wi-Fi/LAN → Regional Fiber'
-                              : selectedFlow.transport_medium === 'anycast_edge'
-                                ? 'Wi-Fi/LAN → Local Anycast Edge'
-                                : 'Wi-Fi/LAN → Fiber → Undersea Cable'}
-                        </span>
+                        <div className="space-y-0.5">
+                          <span className="text-slate-200 flex items-center gap-1 font-medium">
+                            <Wifi className="w-3 h-3 text-sky-400 shrink-0" />
+                            {selectedFlow.transport_medium === 'satellite'
+                              ? 'Verified Satellite Link'
+                              : selectedFlow.transport_medium === 'terrestrial_fiber'
+                                ? 'Domestic Terrestrial Land Fiber'
+                                : 'Land Fiber → Undersea Cable'}
+                          </span>
+                          {selectedFlow.transport_evidence && (
+                            <div className="text-[10px] text-slate-400 leading-snug">
+                              {selectedFlow.transport_evidence}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
+
+                    {/* Automatic Live Measured Travel Path (Full Hop-by-Hop City Itinerary!) */}
+                    {selectedFlow.trace_verified && (
+                      <div className="rounded-xl bg-amber-950/20 border border-amber-500/30 p-3 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                            <Route className="w-3.5 h-3.5" />
+                            <span>Live Measured Travel Path</span>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-[9px] text-emerald-300 font-semibold">
+                            Auto-Traced Live
+                          </span>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-900/60 border border-slate-800/80 text-[11px]">
+                            <span className="text-sky-300 font-medium truncate">
+                              1. {status?.home?.city || 'Origin'} (Your PC)
+                            </span>
+                            <span className="font-mono-tech text-[10px] text-slate-400">0 ms</span>
+                          </div>
+                          {(selectedFlow.route_hops || []).map((hop, idx) => (
+                            <button
+                              key={`${hop.ttl}-${hop.ip}`}
+                              onClick={() => onFlyTo(hop.lng, hop.lat, 5.0)}
+                              className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-900/60 hover:bg-amber-500/15 border border-slate-800/80 text-[11px] cursor-pointer transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-slate-100 truncate">
+                                  {idx + 2}. {countryFlag(hop.country_code)} {hop.city}, {hop.country}
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate font-mono-tech">
+                                  TTL {hop.ttl} · {hop.ip}
+                                  {hop.org_name ? ` · ${hop.org_name}` : ''}
+                                </div>
+                              </div>
+                              <span className="font-mono-tech text-[10px] text-amber-300 shrink-0">
+                                {hop.rtt_ms !== null ? `${hop.rtt_ms} ms` : '—'}
+                              </span>
+                            </button>
+                          ))}
+                          <button
+                            onClick={() => onFlyTo(selectedFlow.lng, selectedFlow.lat, 5.2)}
+                            className="w-full text-left flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-emerald-950/35 hover:bg-emerald-900/40 border border-emerald-500/30 text-[11px] cursor-pointer transition-colors"
+                          >
+                            <span className="text-emerald-200 font-medium truncate">
+                              {(selectedFlow.route_hops?.length || 0) + 2}.{' '}
+                              {countryFlag(selectedFlow.country_code)} {selectedFlow.city},{' '}
+                              {selectedFlow.country} (Destination)
+                            </span>
+                            <span className="font-mono-tech text-[10px] text-emerald-300 shrink-0">
+                              {selectedFlow.rtt_ms !== null && selectedFlow.rtt_ms !== undefined
+                                ? `${selectedFlow.rtt_ms} ms`
+                                : '—'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {selectedFlow.transit_orgs && selectedFlow.transit_orgs.length > 0 && (
+                          <div className="text-[10px] text-slate-400 leading-snug">
+                            <span className="text-slate-300 font-medium">Measured Carriers: </span>
+                            {selectedFlow.transit_orgs.slice(0, 4).join(' → ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {/* Real-Time Anycast & RTT Physics Correction Callout */}
                     {(selectedFlow.geo_corrected || selectedFlow.is_anycast) && (
@@ -603,8 +674,21 @@ export function InspectorDrawer({
                         </div>
 
                         <div className="text-[10px] text-slate-400 leading-relaxed">
-                          Shortest optical path via BU-welded TeleGeography subsea graph (fiber distance vs{' '}
-                          {formatDistance(selectedCableRoute.direct_km)} direct great-circle).
+                          {selectedCableRoute.carrier_matched &&
+                          selectedCableRoute.matched_carriers &&
+                          selectedCableRoute.matched_carriers.length > 0 ? (
+                            <span className="text-emerald-300">
+                              Carrier-Matched Cable via {selectedCableRoute.matched_carriers.join(', ')}
+                              {selectedCableRoute.hop_anchored ? ' · Anchored to live router hops' : ''}
+                            </span>
+                          ) : (
+                            <>
+                              {selectedCableRoute.hop_anchored
+                                ? 'Anchored to live measured router hops over BU-welded TeleGeography subsea graph'
+                                : 'Shortest optical path via BU-welded TeleGeography subsea graph'}{' '}
+                              (fiber distance vs {formatDistance(selectedCableRoute.direct_km)} direct great-circle).
+                            </>
+                          )}
                         </div>
                       </div>
                     )}

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Activity,
   Cable,
   Compass,
   GitBranch,
@@ -42,6 +43,12 @@ interface MapControlsProps {
   selectedCable: SelectedCable | null;
   selectedGroundStation: GroundStation | null;
   flowsAtGroundStation: ConnectionFlow[];
+  transportBreakdown: {
+    terrestrial: number;
+    subsea: number;
+    satellite: number;
+    traced: number;
+  };
   onBaseStyleChange: (s: BaseMapStyle) => void;
   onRouteModeChange: (m: RouteMode) => void;
   onProjectionToggle: () => void;
@@ -96,6 +103,7 @@ export function MapControls({
   selectedCable,
   selectedGroundStation,
   flowsAtGroundStation,
+  transportBreakdown,
   onBaseStyleChange,
   onRouteModeChange,
   onProjectionToggle,
@@ -210,17 +218,63 @@ export function MapControls({
           </div>
         )}
 
-        {/* Prominent 4-Way Data Routing Mode Switcher (Subsea Cables / LEO Satellite / Direct Arcs / Both) */}
+        {/* Live Measured Transport Breakdown Pill */}
+        {routeMode === 'auto' && (
+          <div
+            className="pointer-events-auto hud-glass-subtle rounded-xl px-2.5 py-1 flex items-center gap-2 text-[10px] text-slate-300"
+            title="Real-time measured physical transport per active connection"
+          >
+            <span className="flex items-center gap-1 text-emerald-300 font-semibold">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              Live Transport:
+            </span>
+            <span className="font-mono-tech text-amber-200">{transportBreakdown.terrestrial} Land</span>
+            <span className="text-slate-600">·</span>
+            <span className="font-mono-tech text-cyan-200">{transportBreakdown.subsea} Subsea</span>
+            <span className="text-slate-600">·</span>
+            <span className="font-mono-tech text-violet-300">{transportBreakdown.satellite} Sat</span>
+            {transportBreakdown.traced > 0 && (
+              <>
+                <span className="text-slate-600">·</span>
+                <span className="font-mono-tech text-emerald-300">
+                  {transportBreakdown.traced} Hop-Traced
+                </span>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Prominent 4-Way Data Routing Mode Switcher (Live Auto Real / Subsea / LEO Sim / Direct Arcs) */}
         <div
           className="pointer-events-auto hud-glass rounded-xl p-1 flex items-center gap-0.5 text-[11px]"
-          title="Switch how data pathways are routed: real undersea fiber cables, live LEO satellites, direct arcs, or both"
+          title="Live Auto detects each connection's real physical path (Land Fiber vs Subsea Cable + Measured Hops vs Satellite). Other tabs offer comparison views."
         >
           {(
             [
-              { id: 'subsea', label: 'Subsea Cables', icon: Waves, activeCls: 'bg-cyan-500/25 text-cyan-200 border-cyan-400/45' },
-              { id: 'satellite', label: 'LEO Satellite', icon: Orbit, activeCls: 'bg-violet-500/25 text-violet-200 border-violet-400/45' },
-              { id: 'arcs', label: 'Direct Arcs', icon: GitBranch, activeCls: 'bg-sky-500/25 text-sky-200 border-sky-400/45' },
-              { id: 'hybrid', label: 'Both', icon: Sparkles, activeCls: 'bg-emerald-500/25 text-emerald-200 border-emerald-400/45' },
+              {
+                id: 'auto',
+                label: 'Live Auto',
+                icon: Activity,
+                activeCls: 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50',
+              },
+              {
+                id: 'subsea',
+                label: 'Subsea',
+                icon: Waves,
+                activeCls: 'bg-cyan-500/25 text-cyan-200 border-cyan-400/45',
+              },
+              {
+                id: 'satellite',
+                label: 'LEO Sat (Sim)',
+                icon: Orbit,
+                activeCls: 'bg-violet-500/25 text-violet-200 border-violet-400/45',
+              },
+              {
+                id: 'arcs',
+                label: 'Direct Arcs',
+                icon: GitBranch,
+                activeCls: 'bg-sky-500/25 text-sky-200 border-sky-400/45',
+              },
             ] as const
           ).map((mode) => {
             const Icon = mode.icon;

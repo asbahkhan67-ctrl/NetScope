@@ -48,6 +48,8 @@ class HomeUpdateRequest(BaseModel):
     lng: float
     auto_detect: bool = False
     detected_method: str = "manual"
+    accuracy_m: Optional[float] = None
+    location_source: str = ""
 
 
 class CableRouteTarget(BaseModel):
@@ -55,6 +57,8 @@ class CableRouteTarget(BaseModel):
     lat: float
     lng: float
     country: str = ""
+    waypoints: list[list[Any]] = []
+    transit_asns: list[int] = []
 
 
 class CableRoutesRequest(BaseModel):
@@ -138,19 +142,29 @@ async def get_ground_stations():
 
 @app.post("/api/cable-routes")
 async def compute_cable_routes(req: CableRoutesRequest):
-    """Compute realistic Dijkstra routes over real TeleGeography submarine cables."""
+    """Compute carrier-ASN-matched, hop-anchored Dijkstra routes over real TeleGeography submarine cables."""
     h_lat = round(req.home_lat, 2)
     h_lng = round(req.home_lng, 2)
     h_country = req.home_country or ""
     routes: dict[str, Any] = {}
     for t in req.targets[:120]:
-        routes[t.key] = manager.cable_router.compute_route(
+        wps: list[tuple[float, float, str]] = []
+        for wp in (t.waypoints or [])[:6]:
+            if isinstance(wp, list) and len(wp) >= 2:
+                try:
+                    wps.append((float(wp[0]), float(wp[1]), str(wp[2]) if len(wp) >= 3 else ""))
+                except Exception:
+                    continue
+        asn_tup = tuple(sorted(set(int(a) for a in (t.transit_asns or []) if a)))
+        routes[t.key] = manager.cable_router.compute_hop_anchored_route(
             h_lat,
             h_lng,
             h_country,
             round(t.lat, 2),
             round(t.lng, 2),
             t.country or "",
+            waypoints=wps,
+            transit_asns=asn_tup,
         )
     return JSONResponse(content={"routes": routes})
 
@@ -197,6 +211,8 @@ async def update_home(req: HomeUpdateRequest):
             public_ip=manager.home.public_ip,
             auto_detect=req.auto_detect,
             detected_method=req.detected_method,
+            accuracy_m=req.accuracy_m,
+            location_source=req.location_source,
         )
     )
     await manager.broadcast({"type": "home_updated", "home": updated.model_dump()})
@@ -209,6 +225,12 @@ async def detect_home():
     """Auto-detect user's real-time origin location, ISP/ASN & Cloudflare edge PoP from their internet connection."""
     updated = await manager.auto_detect_home()
     return updated.model_dump()
+
+
+@app.post("/api/settings/home/device-location")
+async def detect_device_home():
+    """Google-Maps-style device location detection via Windows Wi-Fi/GPS Location Service + live ISP metadata."""
+    return await manager.auto_detect_device_home()
 
 
 @app.get("/api/geocode/search")

@@ -15,6 +15,7 @@ import time
 from typing import Any, Awaitable, Callable, Optional
 
 from backend.capture.dns_fallback import DnsFallbackResolver
+from backend.capture.fast_tracer import EnrichedTraceSummary, run_fast_parallel_trace
 from backend.capture.psutil_poller import (
     PsutilPoller,
     RawSocketSample,
@@ -45,6 +46,7 @@ from backend.enrichment.classifier import TrafficClassifier
 from backend.enrichment.ground_stations import GroundStationRegistry
 from backend.enrichment.geoip import (
     GeoIPEnricher,
+    detect_device_home_location,
     detect_home_location,
     haversine_km,
     is_local_ipv6_lan,
@@ -55,6 +57,7 @@ from backend.enrichment.satellites import SatelliteTracker
 from backend.models import (
     ConnectionFlow,
     EngineStatus,
+    FlowHopSummary,
     HomeLocation,
     PrivacyReport,
     TracerouteHop,
@@ -96,6 +99,9 @@ class CaptureManager:
         # Universal penultimate-hop geo verification cache: subnet_key -> (geo_dict or None, timestamp)
         self._hop_geo_cache: dict[str, tuple[Optional[dict[str, Any]], float]] = {}
         self._hop_geo_pending: set[str] = set()
+        # Universal sub-second parallel auto-tracer cache: subnet_key -> (EnrichedTraceSummary or None, timestamp)
+        self._auto_trace_cache: dict[str, tuple[Optional[EnrichedTraceSummary], float]] = {}
+        self._auto_trace_pending: set[str] = set()
         self._platform = get_platform_name()
         self._last_net_check_ts: float = 0.0
         self._last_live_tick_ts: float = 0.0
@@ -252,6 +258,41 @@ class CaptureManager:
         """User-triggered real-time internet location auto-detection."""
         return await self._refresh_home_location(force=True)
 
+    async def auto_detect_device_home(self) -> dict[str, Any]:
+        """Google-Maps-style device location detection (OS Wi-Fi/GPS + live ISP/CF telemetry)."""
+        res = await detect_device_home_location(self.home, self.geoip)
+        detected_home: HomeLocation = res["home"]
+        if res.get("precise"):
+            self._physical_coords = (detected_home.lat, detected_home.lng)
+            self.home = detected_home
+            self.settings["home"] = self.home.model_dump()
+            save_settings(self.settings)
+            self._recompute_flow_locations()
+            await self.broadcast({"type": "home_updated", "home": self.home.model_dump()})
+            await self.broadcast(self.get_initial_snapshot())
+        else:
+            # Refresh live ISP / ASN / Cloudflare PoP metadata without overwriting user's exact pinned town
+            self.home = self.home.model_copy(
+                update={
+                    "public_ip": detected_home.public_ip or self.home.public_ip,
+                    "isp": detected_home.isp or self.home.isp,
+                    "asn": detected_home.asn or self.home.asn,
+                    "cf_colo": detected_home.cf_colo or self.home.cf_colo,
+                    "is_satellite_isp": detected_home.is_satellite_isp,
+                }
+            )
+            self.settings["home"] = self.home.model_dump()
+            save_settings(self.settings)
+            await self.broadcast({"type": "home_updated", "home": self.home.model_dump()})
+        return {
+            "precise": bool(res.get("precise")),
+            "source": str(res.get("source") or "IPAddress"),
+            "accuracy_m": res.get("accuracy_m"),
+            "message": str(res.get("message") or ""),
+            "home": self.home.model_dump(),
+            "ip_suggested_home": detected_home.model_dump(),
+        }
+
     def _recompute_flow_locations(self) -> None:
         """Re-apply intelligent Anycast/rDNS/RTT geolocation and distances after an origin change."""
         for flow in self.flows.values():
@@ -301,7 +342,20 @@ class CaptureManager:
                     flow.geo_note = str(geo.get("geo_note") or "")
                     flow.geo_confidence = str(geo.get("geo_confidence") or "geoip")  # type: ignore[assignment]
                     flow.raw_geo_location = str(geo.get("raw_geo_location") or "")
-                    flow.transport_medium = str(geo.get("transport_medium") or "subsea_fiber")
+                    tr_entry = self._auto_trace_cache.get(self._subnet_key(flow.remote_ip))
+                    tr_sum = tr_entry[0] if tr_entry else None
+                    dist_tmp = haversine_km(self.home.lat, self.home.lng, flow.lat, flow.lng)
+                    tm, te = self._classify_real_transport(
+                        base_medium=str(geo.get("transport_medium") or "subsea_fiber"),
+                        dist_km=dist_tmp,
+                        dest_country=flow.country,
+                        dest_cc=flow.country_code,
+                        org_name=flow.org_name,
+                        geo_note=flow.geo_note,
+                        trace_summary=tr_sum,
+                    )
+                    flow.transport_medium = tm
+                    flow.transport_evidence = te
             flow.distance_km = haversine_km(self.home.lat, self.home.lng, flow.lat, flow.lng)
 
     async def stop(self) -> None:
@@ -605,6 +659,116 @@ class CaptureManager:
                 self._edge_pop_pending.discard(ip)
 
         loop.create_task(_run_edge())
+
+    def _schedule_auto_trace(
+        self,
+        ip: str,
+        port: int,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """
+        Sub-Second Parallel Background Auto-Tracer for EVERY active destination subnet (/24 or /48):
+          - Uses native unprivileged Win32 `IcmpSendEcho` / `Icmp6SendEcho2` (~230-450ms total!)
+          - Captures real intermediate travel cities, transit carrier ASNs (for real cable ownership matching),
+            minimum final-hop RTT, and live satellite hop signatures!
+        """
+        if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+            return
+        sub = self._subnet_key(ip)
+        now = time.time()
+        cached = self._auto_trace_cache.get(sub)
+        if cached and (now - cached[1]) < 1800.0:
+            return
+        if sub in self._auto_trace_pending or len(self._auto_trace_pending) >= 3:
+            return
+        self._auto_trace_pending.add(sub)
+
+        async def _run_auto() -> None:
+            summary: Optional[EnrichedTraceSummary] = None
+            try:
+                summary = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        run_fast_parallel_trace,
+                        ip,
+                        self.geoip,
+                        self.home,
+                        18,
+                        850,
+                        port,
+                        self.sniffer.active,
+                        self._physical_coords,
+                    ),
+                    timeout=5.5,
+                )
+                if summary:
+                    if summary.final_hop_rtt_ms is not None and summary.final_hop_rtt_ms > 0:
+                        prev_rtt = self._rtt_cache.get(ip)
+                        best_rtt = (
+                            min(prev_rtt[0], summary.final_hop_rtt_ms)
+                            if (prev_rtt and prev_rtt[0])
+                            else summary.final_hop_rtt_ms
+                        )
+                        self._rtt_cache[ip] = (best_rtt, time.time())
+                    if summary.penultimate_verified_geo:
+                        self._hop_geo_cache[sub] = (summary.penultimate_verified_geo, time.time())
+            except Exception:
+                summary = None
+            finally:
+                self._auto_trace_cache[sub] = (summary, time.time())
+                self._auto_trace_pending.discard(sub)
+
+        loop.create_task(_run_auto())
+
+    def _classify_real_transport(
+        self,
+        base_medium: str,
+        dist_km: float,
+        dest_country: str,
+        dest_cc: str,
+        org_name: str,
+        geo_note: str,
+        trace_summary: Optional[EnrichedTraceSummary],
+    ) -> tuple[str, str]:
+        """
+        Determine the TRUE physical transport medium + plain-English measurement proof for every flow:
+          - `satellite`: ONLY when home ISP, destination ASN, Starlink gateway, or live traceroute hop proves satellite!
+          - `terrestrial_fiber`: Domestic / short overland route with no ocean crossing!
+          - `subsea_fiber`: International sea/ocean-crossing route (with carrier-ASN & hop-count proof)!
+        """
+        if base_medium == "satellite" or (trace_summary and trace_summary.satellite_detected):
+            reason = (
+                trace_summary.satellite_reason
+                if (trace_summary and trace_summary.satellite_reason)
+                else (f"Satellite ISP ({self.home.isp})" if self.home.is_satellite_isp else f"Satellite network ({org_name})")
+            )
+            return ("satellite", f"Verified Satellite · {reason}")
+
+        same_country = bool(
+            self.home.country_code
+            and dest_cc
+            and self.home.country_code.upper() == dest_cc.upper()
+            and dest_cc.upper() != "XX"
+        )
+        is_domestic = (same_country and dist_km < 1400.0) or dist_km < 200.0 or bool(
+            trace_summary and trace_summary.domestic_only and same_country
+        )
+
+        hop_count = len([h for h in trace_summary.full_hops if not h.is_timeout]) if trace_summary else 0
+        carriers = ", ".join(trace_summary.transit_orgs[:2]) if (trace_summary and trace_summary.transit_orgs) else ""
+
+        if is_domestic:
+            if hop_count > 0:
+                via = f" via {carriers}" if carriers else ""
+                return ("terrestrial_fiber", f"Live {hop_count}-hop domestic land fiber inside {dest_country}{via}")
+            return ("terrestrial_fiber", f"Domestic terrestrial fiber ({dist_km:.0f} km inside {dest_country})")
+
+        if hop_count > 0:
+            via = f" via {carriers}" if carriers else ""
+            return ("subsea_fiber", f"Live {hop_count}-hop international subsea route{via}")
+        if geo_note:
+            return ("subsea_fiber", f"International subsea fiber · {geo_note}")
+        return ("subsea_fiber", f"International subsea fiber ({dist_km:.0f} km to {dest_country})")
 
     def _schedule_hop_geo_probe(
         self,
@@ -954,8 +1118,15 @@ class CaptureManager:
 
             claimed_fiber_rtt = self._claimed_fiber_rtt(raw_geo)
             sub_key = self._subnet_key(s.remote_ip)
+            trace_entry = self._auto_trace_cache.get(sub_key)
+            trace_summary = trace_entry[0] if trace_entry else None
+            if trace_entry is None:
+                self._schedule_auto_trace(s.remote_ip, s.remote_port, loop)
+
             hop_entry = self._hop_geo_cache.get(sub_key)
-            verified_hop = hop_entry[0] if hop_entry else None
+            verified_hop = hop_entry[0] if hop_entry else (
+                trace_summary.penultimate_verified_geo if trace_summary else None
+            )
             edge_entry = self._edge_pop_cache.get(s.remote_ip)
             verified_edge = edge_entry[0] if edge_entry else None
 
@@ -992,15 +1163,8 @@ class CaptureManager:
                 if prov or geo.get("geo_confidence") == "rtt_physics":
                     self._schedule_edge_pop_probe(s.remote_ip, s.remote_port, domain, prov, loop)
 
-            # If live RTT violated the real subsea fiber floor and we haven't traced this /24 yet,
-            # launch a lightweight background penultimate-hop check for ground-truth city verification!
-            if (
-                geo.get("geo_confidence") == "rtt_physics"
-                and hop_entry is None
-                and rtt_ms is not None
-                and rtt_ms > 5.0
-            ):
-                self._schedule_hop_geo_probe(s.remote_ip, rtt_ms, loop)
+            # Parallel auto-trace (_schedule_auto_trace above) runs in ~300ms for every active subnet
+            # and populates penultimate_verified_geo, route_hops, transit_asns & satellite signatures!
             lat = geo.get("lat")
             lng = geo.get("lng")
             if lat is None or lng is None:
@@ -1062,9 +1226,34 @@ class CaptureManager:
             geo_note = str(geo.get("geo_note") or "")
             geo_confidence = str(geo.get("geo_confidence") or "geoip")
             raw_geo_loc = str(geo.get("raw_geo_location") or "")
-            transport_medium = str(geo.get("transport_medium") or "subsea_fiber")
-            if transport_medium == "subsea_fiber" and dist_km < 650.0 and new_cc == self.home.country_code:
-                transport_medium = "terrestrial_fiber"
+            raw_medium = str(geo.get("transport_medium") or "subsea_fiber")
+            transport_medium, transport_evidence = self._classify_real_transport(
+                base_medium=raw_medium,
+                dist_km=dist_km,
+                dest_country=new_country,
+                dest_cc=new_cc,
+                org_name=org_name,
+                geo_note=geo_note,
+                trace_summary=trace_summary,
+            )
+            trace_verified = bool(trace_summary and len(trace_summary.full_hops) > 0)
+            transit_asns = list(trace_summary.transit_asns) if trace_summary else []
+            transit_orgs = list(trace_summary.transit_orgs) if trace_summary else []
+            route_hops: list[FlowHopSummary] = []
+            if trace_summary and trace_summary.city_hops:
+                # Keep only physically coherent intermediate transit cities along the corridor to destination
+                max_corridor = max(dist_km * 1.45 + 1200.0, 2200.0)
+                for ch in trace_summary.city_hops:
+                    if haversine_km(ch.lat, ch.lng, float(lat), float(lng)) < 55.0:
+                        continue
+                    if ch.verified_by != "rdns":
+                        via_km = (
+                            haversine_km(self.home.lat, self.home.lng, ch.lat, ch.lng)
+                            + haversine_km(ch.lat, ch.lng, float(lat), float(lng))
+                        )
+                        if via_km > max_corridor:
+                            continue
+                    route_hops.append(ch)
             conn_role = infer_connection_role(
                 app_category=s.app_category,
                 traffic_category=cls.category,
@@ -1122,6 +1311,11 @@ class CaptureManager:
                     geo_confidence=geo_confidence,  # type: ignore[arg-type]
                     raw_geo_location=raw_geo_loc,
                     transport_medium=transport_medium,
+                    transport_evidence=transport_evidence,
+                    trace_verified=trace_verified,
+                    transit_asns=transit_asns,
+                    transit_orgs=transit_orgs,
+                    route_hops=route_hops,
                 )
                 self.flows[s.flow_id] = flow
                 added.append(flow)
@@ -1133,6 +1327,10 @@ class CaptureManager:
                     or existing.rtt_ms != rtt_ms
                     or existing.geo_corrected != geo_corrected
                     or existing.geo_confidence != geo_confidence
+                    or existing.trace_verified != trace_verified
+                    or existing.transport_medium != transport_medium
+                    or existing.transport_evidence != transport_evidence
+                    or len(existing.route_hops) != len(route_hops)
                 )
                 changed = (
                     existing.status != s.status
@@ -1170,6 +1368,11 @@ class CaptureManager:
                 existing.geo_confidence = geo_confidence  # type: ignore[assignment]
                 existing.raw_geo_location = raw_geo_loc
                 existing.transport_medium = transport_medium
+                existing.transport_evidence = transport_evidence
+                existing.trace_verified = trace_verified
+                existing.transit_asns = transit_asns
+                existing.transit_orgs = transit_orgs
+                existing.route_hops = route_hops
                 existing.bytes_sent = b_sent
                 existing.bytes_recv = b_recv
                 existing.bps_out = round(bps_out, 1)

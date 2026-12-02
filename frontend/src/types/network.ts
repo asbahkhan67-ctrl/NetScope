@@ -24,7 +24,7 @@ export type GeoConfidenceType =
   | 'geoip';
 export type BaseMapStyle = 'satellite' | 'dark' | 'terrain';
 export type ProjectionMode = 'globe' | 'mercator';
-export type RouteMode = 'subsea' | 'satellite' | 'arcs' | 'hybrid';
+export type RouteMode = 'auto' | 'subsea' | 'satellite' | 'arcs' | 'hybrid';
 
 export interface GroundStation {
   id: string;
@@ -51,6 +51,9 @@ export interface CableRouteInfo {
   terrestrial_legs: [number, number][][];
   subsea_coords: [number, number][][];
   full_path: [number, number][];
+  carrier_matched?: boolean;
+  matched_carriers?: string[];
+  hop_anchored?: boolean;
 }
 
 export interface SatelliteHop {
@@ -128,6 +131,34 @@ export interface HomeLocation {
   cf_colo?: string;
   is_satellite_isp?: boolean;
   detected_method?: string;
+  accuracy_m?: number | null;
+  location_source?: string;
+}
+
+export interface DeviceLocationResult {
+  precise: boolean;
+  source: string;
+  accuracy_m: number | null;
+  message: string;
+  home: HomeLocation;
+  ip_suggested_home?: HomeLocation;
+}
+
+export interface FlowHopSummary {
+  ttl: number;
+  ip: string;
+  hostname: string;
+  rtt_ms: number | null;
+  asn: number;
+  org_name: string;
+  city: string;
+  country: string;
+  country_code: string;
+  lat: number;
+  lng: number;
+  is_private: boolean;
+  is_satellite: boolean;
+  verified_by: string;
 }
 
 export interface ConnectionFlow {
@@ -176,6 +207,11 @@ export interface ConnectionFlow {
   geo_confidence?: GeoConfidenceType;
   raw_geo_location?: string;
   transport_medium?: string;
+  transport_evidence?: string;
+  trace_verified?: boolean;
+  transit_asns?: number[];
+  transit_orgs?: string[];
+  route_hops?: FlowHopSummary[];
 }
 
 export interface TracerouteHop {

@@ -15,6 +15,10 @@ import time
 import uuid
 from typing import Awaitable, Callable, Optional
 
+from backend.capture.fast_tracer import (
+    run_fast_parallel_trace,
+    win32_parallel_icmp_ready,
+)
 from backend.config import get_platform_name
 from backend.enrichment.anycast import resolve_intelligent_location
 from backend.enrichment.geoip import (
@@ -178,7 +182,12 @@ class TracerouteRunner:
         physical_coords: Optional[tuple[float, float]] = None,
     ) -> TracerouteResult:
         trace_id = f"tr-{uuid.uuid4().hex[:10]}"
-        engine_name = "scapy_icmp" if self.scapy_active else ("tracert" if self._platform == "windows" else "traceroute")
+        use_fast_win32 = win32_parallel_icmp_ready()
+        engine_name = (
+            "win32_parallel_icmp"
+            if use_fast_win32
+            else ("scapy_icmp" if self.scapy_active else ("tracert" if self._platform == "windows" else "traceroute"))
+        )
         result = TracerouteResult(
             id=trace_id,
             target_ip=target_ip,
@@ -193,7 +202,29 @@ class TracerouteRunner:
         await on_update(result, None)
 
         try:
-            if self.scapy_active:
+            if use_fast_win32:
+                loop = asyncio.get_running_loop()
+                summary = await loop.run_in_executor(
+                    None,
+                    run_fast_parallel_trace,
+                    target_ip,
+                    self.geoip,
+                    home,
+                    max_hops,
+                    950,
+                    443,
+                    self.scapy_active,
+                    physical_coords,
+                )
+                result.engine = summary.engine
+                if summary.full_hops:
+                    for hop in summary.full_hops:
+                        result.hops.append(hop)
+                        await on_update(result, hop)
+                else:
+                    result.engine = "tracert"
+                    await self._run_native(result, home, on_update, max_hops, physical_coords)
+            elif self.scapy_active:
                 ok = await self._run_scapy(result, home, on_update, max_hops, physical_coords)
                 if not ok:
                     result.engine = "tracert" if self._platform == "windows" else "traceroute"

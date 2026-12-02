@@ -216,6 +216,7 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
       'src-sat-tracks': { type: 'geojson', data: EMPTY_FC },
       'src-satellites': { type: 'geojson', data: EMPTY_FC },
       'src-ground-stations': { type: 'geojson', data: EMPTY_FC },
+      'src-flow-hops': { type: 'geojson', data: EMPTY_FC },
       'src-nodes': { type: 'geojson', data: EMPTY_FC },
       'src-pulse-tails': { type: 'geojson', data: EMPTY_FC },
       'src-pulse-heads': { type: 'geojson', data: EMPTY_FC },
@@ -647,6 +648,20 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
         },
       },
 
+      // 6c. Measured Intermediate Router Waypoint Dots (Live Auto-Traced Cities Along Flow Paths)
+      {
+        id: 'flow-hops-dot',
+        type: 'circle',
+        source: 'src-flow-hops',
+        paint: {
+          'circle-radius': ['case', ['boolean', ['get', 'selected'], false], 4.8, 2.7],
+          'circle-color': ['case', ['boolean', ['get', 'selected'], false], '#fbbf24', '#f59e0b'],
+          'circle-stroke-width': ['case', ['boolean', ['get', 'selected'], false], 1.8, 0.9],
+          'circle-stroke-color': '#ffffff',
+          'circle-opacity': ['case', ['boolean', ['get', 'selected'], false], 0.98, 0.65],
+        },
+      },
+
       // 7. Golden Amber Click-to-Traceroute Hop-by-Hop Route
       {
         id: 'trace-bloom',
@@ -819,13 +834,13 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
         if (isSatFlow && satDenseFull.length >= 2) {
           pulsePath = satDenseFull;
         } else if (
-          (routeMode === 'subsea' || routeMode === 'hybrid') &&
+          (routeMode === 'auto' || routeMode === 'subsea' || routeMode === 'hybrid') &&
           cRoute &&
           cRoute.full_path &&
           cRoute.full_path.length >= 2
         ) {
           pulsePath = densifyPolyline(cRoute.full_path as Coord2D[], [jLng, jLat]);
-        } else if (routeMode === 'arcs' || routeMode === 'hybrid') {
+        } else if (routeMode === 'arcs' || routeMode === 'hybrid' || routeMode === 'auto') {
           pulsePath = arcPoints;
         }
 
@@ -1431,13 +1446,15 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
 
       const hasTrace = Boolean(activeTrace && activeTrace.hops.length > 0);
       const showDirectArcs = routeMode === 'arcs' || routeMode === 'hybrid';
-      const showSubseaRoutes = routeMode === 'subsea' || routeMode === 'hybrid';
-      const showSatRoutes = routeMode === 'satellite';
+      const showPhysicalRoutes = routeMode === 'auto' || routeMode === 'subsea' || routeMode === 'hybrid';
+      const showSatSim = routeMode === 'satellite';
 
       const arcFeatures: GeoJSON.Feature[] = [];
       const subseaFeatures: GeoJSON.Feature[] = [];
       const terrestrialFeatures: GeoJSON.Feature[] = [];
       const satRouteFeatures: GeoJSON.Feature[] = [];
+      const hopWaypointFeatures: GeoJSON.Feature[] = [];
+      const seenWaypoints = new Set<string>();
       const nodeFeatures: GeoJSON.Feature[] = [];
 
       for (const arc of precomputedArcs) {
@@ -1476,8 +1493,8 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
           });
         }
 
-        // LEO Satellite Relay Paths ('satellite' mode OR real Satellite ISP connections like Starlink!)
-        if ((showSatRoutes || isNativeSatFlow) && arc.satSegments.length > 0) {
+        // LEO Satellite Relay Paths ('satellite' simulation mode OR verified real Satellite flows in Live Auto!)
+        if ((showSatSim || isNativeSatFlow) && arc.satSegments.length > 0) {
           satRouteFeatures.push({
             type: 'Feature',
             properties: {
@@ -1495,9 +1512,12 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
           });
         }
 
-        // Physical Submarine Cable & Terrestrial Backhaul Paths ('subsea' and 'hybrid')
-        if (showSubseaRoutes && !(isNativeSatFlow && arc.satSegments.length > 0) && arc.cableRoute) {
-          if (arc.subseaSegments.length > 0) {
+        // Physical Submarine Cable & Hop-Anchored Terrestrial Fiber Paths ('auto', 'subsea', 'hybrid')
+        if (showPhysicalRoutes && !(isNativeSatFlow && arc.satSegments.length > 0) && arc.cableRoute) {
+          const isDomesticLand =
+            routeMode === 'auto' && arc.flow.transport_medium === 'terrestrial_fiber';
+
+          if (!isDomesticLand && arc.subseaSegments.length > 0) {
             subseaFeatures.push({
               type: 'Feature',
               properties: {
@@ -1520,13 +1540,34 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
               type: 'Feature',
               properties: {
                 flow_id: arc.flow.flow_id,
-                color: col,
-                coreWidth: isSel ? 2.6 : 1.65,
-                coreOpacity: isSel ? 0.95 : hasTrace ? 0.18 : 0.76,
+                color: isSel ? '#fde047' : isDomesticLand ? '#34d399' : col,
+                coreWidth: isSel ? 2.8 : isDomesticLand ? 2.2 : 1.65,
+                coreOpacity: isSel ? 0.98 : hasTrace ? 0.18 : isDomesticLand ? 0.9 : 0.76,
               },
               geometry: {
                 type: 'MultiLineString',
                 coordinates: arc.terrestrialSegments,
+              },
+            });
+          }
+        }
+
+        // Real Measured Intermediate Router City Waypoints along this flow's live travel path
+        if (!hasTrace && showPhysicalRoutes && arc.flow.route_hops && arc.flow.route_hops.length > 0) {
+          for (const hop of arc.flow.route_hops) {
+            const wKey = `${isSel ? 'S' : 'N'}:${hop.lat.toFixed(1)},${hop.lng.toFixed(1)}`;
+            if (!isSel && seenWaypoints.has(wKey)) continue;
+            seenWaypoints.add(wKey);
+            hopWaypointFeatures.push({
+              type: 'Feature',
+              properties: {
+                flow_id: arc.flow.flow_id,
+                city: hop.city,
+                selected: isSel,
+              },
+              geometry: {
+                type: 'Point',
+                coordinates: [hop.lng, hop.lat],
               },
             });
           }
@@ -1563,6 +1604,10 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
       (map.getSource('src-sat-routes') as maplibregl.GeoJSONSource | undefined)?.setData({
         type: 'FeatureCollection',
         features: satRouteFeatures,
+      });
+      (map.getSource('src-flow-hops') as maplibregl.GeoJSONSource | undefined)?.setData({
+        type: 'FeatureCollection',
+        features: hopWaypointFeatures,
       });
       (map.getSource('src-nodes') as maplibregl.GeoJSONSource | undefined)?.setData({
         type: 'FeatureCollection',
@@ -1832,21 +1877,31 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
                         : formatDistance(hoverCard.flow.distance_km)}
                   </span>
                 </div>
+                {hoverCard.flow.route_hops && hoverCard.flow.route_hops.length > 0 && (
+                  <div className="text-[10px] text-amber-200/95 bg-amber-950/35 border border-amber-500/25 rounded-md px-2 py-0.5 leading-snug">
+                    Path: {home.city} → {hoverCard.flow.route_hops.map((h) => h.city).join(' → ')} →{' '}
+                    {hoverCard.flow.city.split(' (')[0]}
+                  </div>
+                )}
                 {hoverCard.flow.geo_corrected && hoverCard.flow.geo_note && (
                   <div className="text-[10px] text-emerald-300/95 bg-emerald-950/45 border border-emerald-500/30 rounded-md px-2 py-0.5 leading-snug">
                     {hoverCard.flow.geo_note}
                   </div>
                 )}
-                {routeMode === 'satellite' && hoverCard.satRoute && hoverCard.satRoute.satellites.length > 0 ? (
+                {(routeMode === 'satellite' || hoverCard.flow.transport_medium === 'satellite') &&
+                hoverCard.satRoute &&
+                hoverCard.satRoute.satellites.length > 0 ? (
                   <div className="text-[10px] text-violet-300/95 truncate bg-violet-950/45 border border-violet-500/30 rounded-md px-2 py-0.5">
-                    Via {hoverCard.satRoute.satellites.map((s) => s.name).join(' → ')} (~{hoverCard.satRoute.min_sat_rtt_ms}ms)
+                    {hoverCard.flow.transport_medium === 'satellite' ? 'Satellite' : 'Sim LEO'}:{' '}
+                    {hoverCard.satRoute.satellites.map((s) => s.name).join(' → ')} (~{hoverCard.satRoute.min_sat_rtt_ms}ms)
                   </div>
                 ) : (
                   hoverCard.cableRoute &&
                   hoverCard.cableRoute.cables.length > 0 &&
                   routeMode !== 'arcs' && (
                     <div className="text-[10px] text-cyan-300/95 truncate bg-cyan-950/40 border border-cyan-500/25 rounded-md px-2 py-0.5">
-                      Via {hoverCard.cableRoute.cables.slice(0, 2).join(' → ')}
+                      {hoverCard.cableRoute.carrier_matched ? 'Carrier Cable: ' : 'Via '}
+                      {hoverCard.cableRoute.cables.slice(0, 2).join(' → ')}
                     </div>
                   )
                 )}

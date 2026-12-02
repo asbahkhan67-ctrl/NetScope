@@ -24,10 +24,10 @@ export default function App() {
   const ns = useNetScope();
   const globeRef = useRef<GlobeCanvasHandle | null>(null);
 
-  // Map & visual state (Zoom Earth defaults — start in real Subsea Cable Routing mode!)
+  // Map & visual state — default to Live Auto (Real Measured Transport: Land Fiber / Subsea Cable / Satellite)!
   const [baseStyle, setBaseStyle] = useState<BaseMapStyle>('satellite');
   const [projection, setProjection] = useState<ProjectionMode>('globe');
-  const [routeMode, setRouteMode] = useState<RouteMode>('subsea');
+  const [routeMode, setRouteMode] = useState<RouteMode>('auto');
   const [showCables, setShowCables] = useState(true);
   const [showGroundStations, setShowGroundStations] = useState(true);
   const [showSatellites, setShowSatellites] = useState(false);
@@ -36,7 +36,8 @@ export default function App() {
   const [pickingHome, setPickingHome] = useState(false);
 
   const cableRoutes = useCableRoutes(ns.home, ns.flows);
-  const satEnabled = showSatellites || routeMode === 'satellite';
+  const hasRealSatFlows = ns.flows.some((f) => f.transport_medium === 'satellite');
+  const satEnabled = showSatellites || routeMode === 'satellite' || hasRealSatFlows;
   const satellites = useSatellites(ns.home, satEnabled);
   const satelliteRoutes = useSatelliteRoutes(ns.home, ns.flows, routeMode === 'satellite');
 
@@ -150,6 +151,20 @@ export default function App() {
     [ns.flows],
   );
 
+  const transportBreakdown = useMemo(() => {
+    let terrestrial = 0;
+    let subsea = 0;
+    let satellite = 0;
+    let traced = 0;
+    for (const f of visibleGlobeFlows) {
+      if (f.trace_verified) traced += 1;
+      if (f.transport_medium === 'satellite') satellite += 1;
+      else if (f.transport_medium === 'terrestrial_fiber') terrestrial += 1;
+      else subsea += 1;
+    }
+    return { terrestrial, subsea, satellite, traced };
+  }, [visibleGlobeFlows]);
+
   const handleSelectFlow = useCallback((flow: ConnectionFlow) => {
     setSelectedFlowId(flow.flow_id);
     setDrawerTab('inspect');
@@ -174,7 +189,7 @@ export default function App() {
 
   const handleRouteModeChange = useCallback((mode: RouteMode) => {
     setRouteMode(mode);
-    if (mode === 'subsea') {
+    if (mode === 'subsea' || mode === 'auto') {
       setShowCables(true);
     } else if (mode === 'satellite') {
       setShowSatellites(true);
@@ -184,9 +199,8 @@ export default function App() {
   const handleToggleCables = useCallback(() => {
     const next = !showCables;
     setShowCables(next);
-    // If user explicitly clicks "Show Cables" ON while in Direct Arcs mode, switch routing to Subsea Cables too!
     if (next && routeMode === 'arcs') {
-      setRouteMode('subsea');
+      setRouteMode('auto');
     }
   }, [showCables, routeMode]);
 
@@ -195,7 +209,7 @@ export default function App() {
     if (currentlyVisible) {
       setShowSatellites(false);
       if (routeMode === 'satellite') {
-        setRouteMode('subsea');
+        setRouteMode('auto');
       }
     } else {
       setShowSatellites(true);
@@ -235,6 +249,14 @@ export default function App() {
       globeRef.current?.flyTo(updated.lng, updated.lat, 2.8, 14);
     }
     return updated;
+  }, [ns]);
+
+  const handleDetectDeviceLocation = useCallback(async () => {
+    const res = await ns.detectDeviceLocation();
+    if (res?.precise && res.home) {
+      globeRef.current?.flyTo(res.home.lng, res.home.lat, 4.2, 16);
+    }
+    return res;
   }, [ns]);
 
   return (
@@ -365,6 +387,7 @@ export default function App() {
         selectedCable={selectedCable}
         selectedGroundStation={selectedGroundStation}
         flowsAtGroundStation={flowsAtSelectedStation}
+        transportBreakdown={transportBreakdown}
         onBaseStyleChange={setBaseStyle}
         onRouteModeChange={handleRouteModeChange}
         onProjectionToggle={() =>
@@ -412,6 +435,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onSaveHome={handleSaveHome}
         onAutoDetectHome={handleAutoDetectHome}
+        onDetectDeviceLocation={handleDetectDeviceLocation}
         onStartPickOnGlobe={() => setPickingHome(true)}
       />
     </main>

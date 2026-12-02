@@ -10,7 +10,12 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { EngineStatus, GeocodeResult, HomeLocation } from '../types/network';
+import type {
+  DeviceLocationResult,
+  EngineStatus,
+  GeocodeResult,
+  HomeLocation,
+} from '../types/network';
 import { countryFlag } from '../utils/format';
 
 interface HomeSettingsModalProps {
@@ -28,6 +33,7 @@ interface HomeSettingsModalProps {
     detected_method?: string;
   }) => Promise<void>;
   onAutoDetectHome: () => Promise<HomeLocation | null>;
+  onDetectDeviceLocation: () => Promise<DeviceLocationResult | null>;
   onStartPickOnGlobe: () => void;
 }
 
@@ -49,6 +55,7 @@ export function HomeSettingsModal({
   onClose,
   onSaveHome,
   onAutoDetectHome,
+  onDetectDeviceLocation,
   onStartPickOnGlobe,
 }: HomeSettingsModalProps) {
   const [city, setCity] = useState(home.city);
@@ -59,7 +66,9 @@ export function HomeSettingsModal({
   const [autoDetect, setAutoDetect] = useState(home.auto_detect);
   const [saving, setSaving] = useState(false);
   const [detecting, setDetecting] = useState(false);
+  const [detectingDevice, setDetectingDevice] = useState(false);
   const [detectBanner, setDetectBanner] = useState('');
+  const [detectWarn, setDetectWarn] = useState(false);
 
   // Global city search state
   const [cityQuery, setCityQuery] = useState('');
@@ -112,9 +121,36 @@ export function HomeSettingsModal({
 
   if (!open) return null;
 
+  const handleDetectDevice = async () => {
+    setDetectingDevice(true);
+    setDetectBanner('');
+    setDetectWarn(false);
+    try {
+      const res = await onDetectDeviceLocation();
+      if (res?.precise && res.home) {
+        setCity(res.home.city);
+        setCountry(res.home.country);
+        setCc(res.home.country_code);
+        setLat(String(res.home.lat));
+        setLng(String(res.home.lng));
+        setAutoDetect(true);
+        setDetectBanner(`${res.message} — ${res.home.city}, ${res.home.country}`);
+      } else if (res) {
+        setDetectWarn(true);
+        setDetectBanner(res.message);
+      } else {
+        setDetectWarn(true);
+        setDetectBanner('Could not reach device location service. Enable Windows Location + Wi-Fi or search your city below.');
+      }
+    } finally {
+      setDetectingDevice(false);
+    }
+  };
+
   const handleAutoDetect = async () => {
     setDetecting(true);
     setDetectBanner('');
+    setDetectWarn(false);
     try {
       const detected = await onAutoDetectHome();
       if (detected) {
@@ -127,9 +163,10 @@ export function HomeSettingsModal({
         const ispPart = detected.isp ? ` via ${detected.isp}` : '';
         const cfPart = detected.cf_colo ? ` · Cloudflare Edge ${detected.cf_colo}` : '';
         setDetectBanner(
-          `Detected ${detected.city}, ${detected.country}${ispPart}${cfPart}`,
+          `ISP IP location: ${detected.city}, ${detected.country}${ispPart}${cfPart}`,
         );
       } else {
+        setDetectWarn(true);
         setDetectBanner('Could not reach IP geolocation service (offline). Search or pick on globe instead.');
       }
     } finally {
@@ -175,35 +212,60 @@ export function HomeSettingsModal({
         </div>
 
         <div className="p-4 space-y-4 max-h-[80vh] overflow-y-auto">
-          {/* Primary Action Bar: Auto-Detect by Internet OR Pick Anywhere on 3D Globe */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {/* Primary Action Bar: Exact Device GPS/Wi-Fi OR ISP IP OR Pick Anywhere on 3D Globe */}
+          <div className="space-y-2">
             <button
-              onClick={handleAutoDetect}
-              disabled={detecting}
-              className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+              onClick={handleDetectDevice}
+              disabled={detectingDevice || detecting}
+              className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
             >
-              {detecting ? (
+              {detectingDevice ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <LocateFixed className="w-4 h-4" />
               )}
-              <span>{detecting ? 'Detecting Internet IP...' : 'Auto-Detect by Internet'}</span>
+              <span>
+                {detectingDevice
+                  ? 'Querying Device GPS / Wi-Fi Location...'
+                  : 'Detect Exact Device Location (GPS / Wi-Fi — like Google Maps)'}
+              </span>
             </button>
 
-            <button
-              onClick={() => {
-                onClose();
-                onStartPickOnGlobe();
-              }}
-              className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-200 text-xs font-semibold transition-colors cursor-pointer"
-            >
-              <Crosshair className="w-4 h-4" />
-              <span>Pick Anywhere on 3D Globe</span>
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                onClick={handleAutoDetect}
+                disabled={detecting || detectingDevice}
+                className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {detecting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <MapPin className="w-3.5 h-3.5 text-sky-400" />
+                )}
+                <span>{detecting ? 'Detecting ISP IP...' : 'Detect by Internet IP (ISP)'}</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  onClose();
+                  onStartPickOnGlobe();
+                }}
+                className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-200 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>Pick Anywhere on 3D Globe</span>
+              </button>
+            </div>
           </div>
 
           {detectBanner && (
-            <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/35 px-3 py-2 text-[11px] text-emerald-200">
+            <div
+              className={`rounded-xl px-3 py-2 text-[11px] leading-snug border ${
+                detectWarn
+                  ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                  : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+              }`}
+            >
               {detectBanner}
             </div>
           )}

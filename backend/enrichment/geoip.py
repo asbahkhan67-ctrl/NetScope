@@ -565,3 +565,138 @@ async def detect_home_location(
     if cf_colo and cf_colo != current.cf_colo:
         return current.model_copy(update={"cf_colo": cf_colo})
     return current
+
+
+async def detect_os_device_location() -> Optional[dict[str, Any]]:
+    """
+    Query Windows native WinRT Location Service (`Windows.Devices.Geolocation.Geolocator`),
+    the exact same Wi-Fi BSSID / Cellular / GPS positioning service used by Google Maps & Edge.
+    Returns {lat, lng, accuracy_m, source} or None if unavailable.
+    """
+    import asyncio
+    import json
+    from backend.config import get_platform_name
+
+    if get_platform_name() != "windows":
+        return None
+
+    ps_script = (
+        "$ErrorActionPreference='Stop';"
+        "$null=[Windows.Devices.Geolocation.Geolocator,Windows.Devices.Geolocation,ContentType=WindowsRuntime];"
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
+        "$asTask=([System.WindowsRuntimeSystemExtensions].GetMethods()|"
+        "Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
+        "$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];"
+        "$m=$asTask.MakeGenericMethod([Windows.Devices.Geolocation.Geoposition]);"
+        "$geo=New-Object Windows.Devices.Geolocation.Geolocator;"
+        "$geo.DesiredAccuracy='High';"
+        "$t=$m.Invoke($null,@($geo.GetGeopositionAsync()));"
+        "if(-not $t.Wait(6500)){exit 2};"
+        "$p=$t.Result.Coordinate;"
+        "$out=@{lat=$p.Point.Position.Latitude;lng=$p.Point.Position.Longitude;"
+        "accuracy_m=$p.Accuracy;source=$p.PositionSource.ToString()};"
+        "$out|ConvertTo-Json -Compress"
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            ps_script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.5)
+        raw = stdout.decode("utf-8", errors="ignore").strip()
+        if not raw or not raw.startswith("{"):
+            return None
+        data = json.loads(raw)
+        lat = float(data["lat"])
+        lng = float(data["lng"])
+        acc = float(data.get("accuracy_m") or 0.0)
+        src = str(data.get("source") or "Unknown")
+        if -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0:
+            return {
+                "lat": round(lat, 5),
+                "lng": round(lng, 5),
+                "accuracy_m": round(acc, 1),
+                "source": src,
+            }
+    except Exception:
+        pass
+    return None
+
+
+async def detect_device_home_location(
+    current: HomeLocation, geoip: GeoIPEnricher
+) -> dict[str, Any]:
+    """
+    Google-Maps-style device location detector:
+      1. Queries OS Wi-Fi / GPS / Cell positioning (`Windows.Devices.Geolocation.Geolocator`)
+      2. Always fetches live ISP / ASN / Cloudflare PoP metadata in parallel
+      3. If OS returns true Wi-Fi / GPS / Cellular accuracy (<= 5 km), reverse-geocodes exact town/city
+      4. If OS only has IP-level accuracy (> 5 km, e.g., wired Ethernet desktop with Wi-Fi off),
+         reports that transparently so the user knows why and can enable Wi-Fi or keep their pinned town.
+    """
+    import asyncio
+
+    os_loc, ip_home = await asyncio.gather(
+        detect_os_device_location(),
+        detect_home_location(current, geoip, force=True),
+    )
+
+    if os_loc:
+        acc_m = float(os_loc.get("accuracy_m") or 999999.0)
+        src = str(os_loc.get("source") or "Unknown")
+        is_precise = src.lower() in ("satellite", "wifi", "cellular") or acc_m <= 5000.0
+        if is_precise:
+            rev = await reverse_geocode(os_loc["lat"], os_loc["lng"])
+            method = "device_gps" if src.lower() == "satellite" else "os_wifi"
+            precise_home = ip_home.model_copy(
+                update={
+                    "city": rev.get("city") or ip_home.city,
+                    "country": rev.get("country") or ip_home.country,
+                    "country_code": rev.get("country_code") or ip_home.country_code,
+                    "lat": round(float(os_loc["lat"]), 4),
+                    "lng": round(float(os_loc["lng"]), 4),
+                    "auto_detect": True,
+                    "detected_method": method,
+                    "accuracy_m": round(acc_m, 1),
+                    "location_source": src,
+                }
+            )
+            return {
+                "precise": True,
+                "source": src,
+                "accuracy_m": round(acc_m, 1),
+                "message": f"Exact device location via Windows {src} (±{int(round(acc_m))} m)",
+                "home": precise_home,
+            }
+
+        # OS Location fell back to IPAddress (e.g. Ethernet desktop without Wi-Fi/GPS)
+        fallback_home = ip_home.model_copy(
+            update={
+                "accuracy_m": round(acc_m, 1),
+                "location_source": src,
+            }
+        )
+        return {
+            "precise": False,
+            "source": src,
+            "accuracy_m": round(acc_m, 1),
+            "message": (
+                f"Windows Location returned {src} accuracy (±{max(1, int(round(acc_m / 1000.0)))} km) — "
+                "enable Wi-Fi on this PC for street-level detection, or pick your exact city below."
+            ),
+            "home": fallback_home,
+        }
+
+    return {
+        "precise": False,
+        "source": "IPAddress",
+        "accuracy_m": None,
+        "message": "OS Location Service unavailable — using ISP IP geolocation (enable Windows Location + Wi-Fi for exact GPS/Wi-Fi positioning).",
+        "home": ip_home.model_copy(update={"location_source": "IPAddress"}),
+    }
