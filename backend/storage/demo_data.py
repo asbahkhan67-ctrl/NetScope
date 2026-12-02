@@ -13,15 +13,20 @@ import time
 import uuid
 from typing import Awaitable, Callable, Optional
 
-from backend.capture.psutil_poller import classify_app_category, infer_connection_role
+from backend.capture.psutil_poller import (
+    classify_app_category,
+    infer_connection_role,
+    infer_service_name,
+)
 from backend.enrichment.geoip import haversine_km
 from backend.models import ConnectionFlow, HomeLocation, TracerouteHop, TracerouteResult
 
 DEMO_ENDPOINTS = [
     # (app, proc, domain, ip, port, proto, app_proto, cat, trk_grp, trk_own, city, country, cc, lat, lng, asn, org, enc, cnames)
+    ("Microsoft Edge", "msedge.exe", "chatgpt.com", "104.18.32.47", 443, "TCP", "HTTPS / TLS", "normal", "", "", "Dubai (Cloudflare Edge)", "United Arab Emirates", "AE", 25.2048, 55.2708, 13335, "OpenAI / Cloudflare", True, []),
     ("League of Legends", "League of Legends.exe", "me1-game.riotgames.com", "104.160.131.3", 5119, "UDP", "Game UDP (Riot/LoL)", "normal", "", "", "Manama (Riot Server)", "Bahrain", "BH", 26.2285, 50.5860, 6507, "Riot Games, Inc.", True, []),
-    ("Google Chrome", "chrome.exe", "youtube.com", "142.250.185.142", 443, "UDP", "QUIC / HTTP3", "normal", "", "", "Frankfurt", "Germany", "DE", 50.1109, 8.6821, 15169, "Google LLC", True, []),
-    ("Google Chrome", "chrome.exe", "rr4---sn-4g5e6nze.googlevideo.com", "173.194.186.10", 443, "UDP", "QUIC / HTTP3", "cdn", "", "", "Dubai", "United Arab Emirates", "AE", 25.2048, 55.2708, 15169, "Google Global Cache", True, ["youtube.com"]),
+    ("Microsoft Edge", "msedge.exe", "youtube.com", "142.250.185.142", 443, "UDP", "QUIC / HTTP3", "normal", "", "", "Frankfurt", "Germany", "DE", 50.1109, 8.6821, 15169, "Google LLC", True, []),
+    ("Microsoft Edge", "msedge.exe", "rr4---sn-4g5e6nze.googlevideo.com", "173.194.186.10", 443, "UDP", "QUIC / HTTP3", "cdn", "", "", "Dubai", "United Arab Emirates", "AE", 25.2048, 55.2708, 15169, "Google Global Cache", True, ["youtube.com"]),
     ("Google Chrome", "chrome.exe", "doubleclick.net", "142.250.184.226", 443, "TCP", "HTTPS / TLS", "tracker", "Advertising", "Google", "Dublin", "Ireland", "IE", 53.3498, -6.2603, 15169, "Google LLC", True, ["pagead2.googlesyndication.com"]),
     ("Google Chrome", "chrome.exe", "googlesyndication.com", "216.58.212.162", 443, "TCP", "HTTPS / TLS", "tracker", "Advertising", "Google", "Ashburn", "United States", "US", 39.0438, -77.4874, 15169, "Google LLC", True, []),
     ("Google Chrome", "chrome.exe", "google-analytics.com", "172.217.16.238", 443, "TCP", "HTTPS / TLS", "tracker", "Analytics", "Google", "Amsterdam", "Netherlands", "NL", 52.3676, 4.9041, 15169, "Google LLC", True, []),
@@ -93,6 +98,9 @@ class DemoTrafficSimulator:
             dist_km = haversine_km(home.lat, home.lng, lat, lng)
             app_cat = classify_app_category(app, proc, f"C:\\Program Files\\{app}\\{proc}")
             role = infer_connection_role(app_cat, cat, proto, port, app_proto, dom, app)
+            svc_name = infer_service_name(
+                domain=dom, cname_chain=cnames, org_name=org, app_name=app
+            )
             est_rtt = round(max(18.0, 22.0 + dist_km / 65.0), 1)
             flows.append(
                 ConnectionFlow(
@@ -100,6 +108,7 @@ class DemoTrafficSimulator:
                     app_name=app,
                     app_category=app_cat,  # type: ignore[arg-type]
                     connection_role=role,
+                    service_name=svc_name,
                     process_name=proc,
                     exe_path=f"C:\\Program Files\\{app}\\{proc}",
                     pid=1040 + idx * 137,

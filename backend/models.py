@@ -65,6 +65,7 @@ class ConnectionFlow(BaseModel):
     app_name: str
     app_category: AppCategoryType = "Other"
     connection_role: str = "Web / API"
+    service_name: str = ""
     process_name: str
     exe_path: str = ""
     pid: int = 0
@@ -224,3 +225,4 @@ class EngineStatus(BaseModel):
     recording_started_at: Optional[float] = None
     demo_mode: bool = False
     lan_skipped_count: int = 0
+    udp_sockets_hidden: int = 0

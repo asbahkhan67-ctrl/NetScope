@@ -24,12 +24,32 @@ FRIENDLY_APP_NAMES: dict[str, str] = {
     "teams": "Microsoft Teams",
     "ms-teams": "Microsoft Teams",
     "zoom": "Zoom",
+    "chatgpt": "ChatGPT",
+    "openai": "ChatGPT",
+    "claude": "Claude",
+    "perplexity": "Perplexity",
+    "notion": "Notion",
+    "figma": "Figma",
+    "rustdesk": "RustDesk",
     "code": "VS Code",
     "cursor": "Cursor",
     "antigravity": "Antigravity",
     "language_server_windows_x64": "Antigravity AI",
     "language_server": "Language Server",
     "msmpeng": "Windows Defender",
+    "mpdefendercoreservice": "Windows Defender",
+    "lockapp": "Windows Lock Screen",
+    "widgets": "Windows Widgets",
+    "widgetservice": "Windows Widgets",
+    "phoneexperiencehost": "Phone Link",
+    "msedgewebview2": "Edge WebView (System)",
+    "mousocoreworker": "Windows Update",
+    "usoclient": "Windows Update",
+    "tiworker": "Windows Update",
+    "trustedinstaller": "Windows Update",
+    "backgroundtaskhost": "Windows Background",
+    "runtimebroker": "Windows System",
+    "smartscreen": "Windows Security",
     "warp-svc": "Cloudflare WARP",
     "cloudflare warp": "Cloudflare WARP",
     "python": "Python",
@@ -151,7 +171,7 @@ GAME_PATH_HINTS = (
 )
 COMM_APPS = {
     "discord", "whatsapp", "telegram", "slack", "microsoft teams", "zoom",
-    "skype", "signal", "viber", "messenger",
+    "skype", "signal", "viber", "messenger", "chatgpt", "claude", "perplexity",
 }
 MEDIA_APPS = {
     "spotify", "vlc media player", "obs studio", "itunes", "netflix",
@@ -165,10 +185,13 @@ DEV_APPS = {
 }
 SYSTEM_APPS = {
     "windows system", "os kernel", "windows defender", "windows search",
-    "onedrive", "dropbox", "cloudflare warp", "system process", "system",
-    "searchhost", "msedgewebview2", "svchost", "wuauclt", "tiworker",
-    "backgroundtaskhost", "runtimebroker", "smartscreen", "nvcontainer",
-    "razer", "armourycrate", "icue",
+    "windows lock screen", "windows widgets", "windows update",
+    "windows background", "windows security", "phone link",
+    "edge webview (system)", "onedrive", "dropbox", "cloudflare warp",
+    "system process", "system", "searchhost", "msedgewebview2", "svchost",
+    "wuauclt", "tiworker", "backgroundtaskhost", "runtimebroker",
+    "smartscreen", "nvcontainer", "razer", "armourycrate", "icue",
+    "lockapp", "mpdefendercoreservice",
 }
 
 
@@ -179,14 +202,14 @@ def classify_app_category(app_name: str, process_name: str = "", exe_path: str =
     path_low = (exe_path or "").strip().lower()
 
     if app_low in BROWSER_APPS or any(k in proc_low for k in ("chrome", "msedge", "firefox", "brave", "opera", "vivaldi")):
-        if "webview" in proc_low:
+        if "webview" in proc_low or "webview" in app_low:
             return "System"
         return "Browsers"
     if app_low in GAME_APPS or any(h in path_low for h in GAME_PATH_HINTS):
         return "Games"
     if any(k in proc_low for k in ("league", "riot", "valorant", "rok", "lilith", "unreal", "unityplayer", "easyanticheat", "vanguard", "vgtray")):
         return "Games"
-    if app_low in COMM_APPS or any(k in proc_low for k in ("discord", "whatsapp", "telegram", "zoom", "teams", "slack")):
+    if app_low in COMM_APPS or any(k in proc_low for k in ("discord", "whatsapp", "telegram", "zoom", "teams", "slack", "chatgpt", "claude")):
         return "Communication"
     if app_low in MEDIA_APPS or any(k in proc_low for k in ("spotify", "vlc", "obs", "torrent")):
         return "Media"
@@ -196,12 +219,103 @@ def classify_app_category(app_name: str, process_name: str = "", exe_path: str =
         app_low in SYSTEM_APPS
         or "\\windows\\system32" in path_low
         or "\\windows\\syswow64" in path_low
+        or "\\windows\\systemapps\\" in path_low
         or "\\windowsapps\\" in path_low
         or "\\programdata\\microsoft\\windows defender" in path_low
-        or proc_low in ("svchost", "system", "lsass", "services", "spoolsv", "msmpeng", "warp-svc", "openvpn", "wireguard")
+        or proc_low in ("svchost", "system", "lsass", "services", "spoolsv", "msmpeng", "mpdefendercoreservice", "lockapp", "warp-svc", "openvpn", "wireguard")
     ):
         return "System"
     return "Other"
+
+
+_SERVICE_DOMAIN_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"), "ChatGPT"),
+    (("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com"), "YouTube"),
+    (("claude.ai", "anthropic.com"), "Claude AI"),
+    (("gemini.google.com", "generativelanguage.googleapis.com", "aistudio.google.com"), "Google Gemini"),
+    (("github.com", "githubusercontent.com", "githubassets.com"), "GitHub"),
+    (("leagueoflegends.com", "riotgames.com", "riotcdn.net"), "League of Legends"),
+    (("lilith.com", "lilithgames.com", "lilithcdn.com"), "Rise of Kingdoms"),
+    (("whatsapp.com", "whatsapp.net"), "WhatsApp"),
+    (("instagram.com", "cdninstagram.com"), "Instagram"),
+    (("facebook.com", "fbcdn.net"), "Facebook"),
+    (("discord.com", "discordapp.com", "discordapp.net", "discord.gg"), "Discord"),
+    (("netflix.com", "nflxvideo.net", "nflximg.net", "netflix.net"), "Netflix"),
+    (("spotify.com", "scdn.co", "spotifycdn.com"), "Spotify"),
+    (("wikipedia.org", "wikimedia.org"), "Wikipedia"),
+    (("reddit.com", "redd.it", "redditmedia.com"), "Reddit"),
+    (("tiktok.com", "tiktokcdn.com", "tiktokv.com"), "TikTok"),
+    (("twitch.tv", "ttvnw.net"), "Twitch"),
+    (("steampowered.com", "steamstatic.com", "steamcommunity.com"), "Steam"),
+    (("twitter.com", "x.com", "twimg.com"), "X / Twitter"),
+    (("linkedin.com", "licdn.com"), "LinkedIn"),
+    (("zoom.us",), "Zoom"),
+    (("telegram.org", "t.me"), "Telegram"),
+    (("bbc.com", "bbc.co.uk"), "BBC"),
+    (("yandex.ru",), "Yandex"),
+    (("baidu.com",), "Baidu"),
+    (("apple.com", "icloud.com", "mzstatic.com"), "Apple"),
+    (("amazon.com", "amazonaws.com", "cloudfront.net"), "Amazon / AWS"),
+    (("outlook.com", "live.com", "office.com", "office365.com", "microsoft.com", "bing.com", "msn.com", "windows.com", "azureedge.net"), "Microsoft"),
+    (("google.com", "googleapis.com", "gstatic.com", "1e100.net", "googleusercontent.com"), "Google"),
+    (("cloudflare.com", "cloudflareclient.com", "cloudflare.net"), "Cloudflare"),
+)
+
+
+def infer_service_name(
+    domain: str = "",
+    cname_chain: list[str] | None = None,
+    org_name: str = "",
+    app_name: str = "",
+) -> str:
+    """Return a clean human-readable service name (e.g. 'ChatGPT', 'YouTube', 'GitHub') for a connection."""
+    candidates: list[str] = []
+    if domain:
+        candidates.append(domain.lower().strip("."))
+    if cname_chain:
+        candidates.extend(c.lower().strip(".") for c in cname_chain if c)
+
+    for cand in candidates:
+        for suffixes, label in _SERVICE_DOMAIN_RULES:
+            for suf in suffixes:
+                if cand == suf or cand.endswith("." + suf):
+                    return label
+
+    org_low = (org_name or "").lower()
+    if "openai" in org_low:
+        return "ChatGPT"
+    if "anthropic" in org_low:
+        return "Claude AI"
+    if "riot games" in org_low:
+        return "Riot Games"
+    if "valve" in org_low:
+        return "Steam"
+    if "netflix" in org_low:
+        return "Netflix"
+    if "facebook" in org_low or "meta platforms" in org_low:
+        return "Meta"
+    if "google" in org_low:
+        return "Google"
+    if "microsoft" in org_low:
+        return "Microsoft"
+    if "amazon" in org_low:
+        return "Amazon / AWS"
+    if "cloudflare" in org_low:
+        return "Cloudflare"
+    if "fastly" in org_low:
+        return "Fastly CDN"
+    if "akamai" in org_low:
+        return "Akamai CDN"
+    if "apple" in org_low:
+        return "Apple"
+
+    if domain:
+        parts = domain.lower().strip(".").split(".")
+        if len(parts) >= 2:
+            root = parts[-2]
+            if len(root) > 2:
+                return root.title()
+    return ""
 
 
 def infer_connection_role(
@@ -398,6 +512,26 @@ class PsutilPoller:
             pname, app_name, exe_path = self._resolve_process(pid)
             port_map[c.laddr.port] = (pid, pname, app_name, exe_path)
         return port_map
+
+    def poll_udp_hidden_count(self) -> int:
+        """
+        Count active non-loopback local UDP sockets whose remote endpoint is hidden by Windows'
+        `GetExtendedUdpTable` API when Npcap is not active.
+        """
+        count = 0
+        try:
+            conns = psutil.net_connections(kind="udp")
+        except Exception:
+            return 0
+        for c in conns:
+            if c.raddr:
+                continue
+            lip = (c.laddr.ip if c.laddr else "").split("%")[0].strip()
+            lport = c.laddr.port if c.laddr else 0
+            if lip in ("127.0.0.1", "::1") or lport in (137, 138, 1900, 5353, 5355):
+                continue
+            count += 1
+        return count
 
     def poll(self) -> list[RawSocketSample]:
         """Collect all active TCP/UDP sockets that have a remote endpoint."""

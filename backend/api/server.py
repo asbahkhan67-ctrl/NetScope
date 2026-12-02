@@ -233,6 +233,27 @@ async def detect_device_home():
     return await manager.auto_detect_device_home()
 
 
+@app.post("/api/capture/retry-pcap")
+async def retry_pcap_capture():
+    """Re-probe Npcap/libpcap and activate live UDP + TLS-SNI sniffing without restarting."""
+    status = await manager.retry_full_capture()
+    payload = status.model_dump()
+    if status.scapy_active:
+        payload["message"] = (
+            "Npcap Full Packet Capture is active! Tracking live IPv4 + IPv6 UDP game servers, "
+            "YouTube QUIC (UDP/443), and TLS SNI domains."
+        )
+    elif status.pcap_driver_present:
+        err = manager.sniffer.error_reason or "reinstall with Admin-only OFF and WinPcap-compatible ON"
+        payload["message"] = f"Npcap driver detected, but sniffer could not attach ({err})."
+    else:
+        payload["message"] = (
+            f"Npcap is not installed yet ({status.udp_sockets_hidden} Windows UDP sockets remain hidden). "
+            "Install Npcap from npcap.com/#download, then click Re-check."
+        )
+    return payload
+
+
 @app.get("/api/geocode/search")
 async def api_geocode_search(q: str = "", limit: int = 8):
     results = await geocode_search(q, limit=min(15, max(1, limit)))

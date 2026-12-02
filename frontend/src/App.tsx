@@ -13,6 +13,7 @@ import type {
   BaseMapStyle,
   CategoryType,
   ConnectionFlow,
+  FocusMode,
   GroundStation,
   ProjectionMode,
   RouteMode,
@@ -20,14 +21,22 @@ import type {
   TracerouteHop,
 } from './types/network';
 
+const MAIN_APP_CATEGORIES = new Set<AppCategoryType>([
+  'Browsers',
+  'Games',
+  'Communication',
+  'Media',
+]);
+
 export default function App() {
   const ns = useNetScope();
   const globeRef = useRef<GlobeCanvasHandle | null>(null);
 
-  // Map & visual state — default to Live Auto (Real Measured Transport: Land Fiber / Subsea Cable / Satellite)!
-  const [baseStyle, setBaseStyle] = useState<BaseMapStyle>('satellite');
+  // Map & visual state — default to Live Solar Day/Night Earth + Live Auto Real Transport!
+  const [baseStyle, setBaseStyle] = useState<BaseMapStyle>('live');
   const [projection, setProjection] = useState<ProjectionMode>('globe');
   const [routeMode, setRouteMode] = useState<RouteMode>('auto');
+  const [focusMode, setFocusMode] = useState<FocusMode>('main');
   const [showCables, setShowCables] = useState(true);
   const [showGroundStations, setShowGroundStations] = useState(true);
   const [showSatellites, setShowSatellites] = useState(false);
@@ -67,7 +76,7 @@ export default function App() {
     ).sort();
   }, [ns.flows]);
 
-  // Flows matching search/category/app/country filters (shown in the Categorized Flows Tree, including hidden apps dimmed so they can be unhidden)
+  // Flows matching search/category/app/country filters
   const filteredFlows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return ns.flows.filter((f) => {
@@ -75,22 +84,40 @@ export default function App() {
       if (appFilter && f.app_name !== appFilter) return false;
       if (countryFilter && f.country !== countryFilter) return false;
       if (q) {
-        const hay = `${f.app_name} ${f.app_category || ''} ${f.connection_role || ''} ${f.domain} ${f.remote_ip} ${f.city} ${f.country} ${f.org_name} ${f.tracker_owner} ${f.app_protocol}`.toLowerCase();
+        const hay = `${f.app_name} ${f.service_name || ''} ${f.app_category || ''} ${f.connection_role || ''} ${f.domain} ${f.remote_ip} ${f.city} ${f.country} ${f.org_name} ${f.tracker_owner} ${f.app_protocol}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [ns.flows, searchQuery, categoryFilter, appFilter, countryFilter]);
 
+  // Apply Focus Mode ("main" declutters Windows/background apps; "active" shows live byte transfers only)
+  // Searching or selecting a specific app automatically bypasses Main hiding so you always find what you search for.
+  const focusFilteredFlows = useMemo(() => {
+    if (focusMode === 'all' || searchQuery.trim() || appFilter) return filteredFlows;
+    if (focusMode === 'active') {
+      return filteredFlows.filter(
+        (f) => (f.bps_in || 0) + (f.bps_out || 0) > 40 || f.flow_id === selectedFlowId,
+      );
+    }
+    // focusMode === 'main': show Browsers (ChatGPT, YouTube tabs), Games, Communication (ChatGPT/Discord/WhatsApp), Media
+    return filteredFlows.filter(
+      (f) =>
+        MAIN_APP_CATEGORIES.has(f.app_category || 'Other') || f.flow_id === selectedFlowId,
+    );
+  }, [filteredFlows, focusMode, searchQuery, appFilter, selectedFlowId]);
+
+  const focusHiddenCount = Math.max(0, filteredFlows.length - focusFilteredFlows.length);
+
   // Visible flows actually drawn on the 3D globe (excludes apps/categories the user toggled hidden!)
   const visibleGlobeFlows = useMemo(() => {
-    if (hiddenApps.size === 0 && hiddenCategories.size === 0) return filteredFlows;
-    return filteredFlows.filter((f) => {
+    if (hiddenApps.size === 0 && hiddenCategories.size === 0) return focusFilteredFlows;
+    return focusFilteredFlows.filter((f) => {
       if (hiddenApps.has(f.app_name)) return false;
       if (hiddenCategories.has(f.app_category || 'Other')) return false;
       return true;
     });
-  }, [filteredFlows, hiddenApps, hiddenCategories]);
+  }, [focusFilteredFlows, hiddenApps, hiddenCategories]);
 
   // Active flows transiting the currently selected Ground Station
   const flowsAtSelectedStation = useMemo<ConnectionFlow[]>(() => {
@@ -312,6 +339,8 @@ export default function App() {
         isReplayMode={ns.isReplayMode}
         totalFlows={ns.flows.length}
         visibleFlows={visibleGlobeFlows.length}
+        focusMode={focusMode}
+        focusHiddenCount={focusHiddenCount}
         trackerCount={trackerCount}
         appCount={availableApps.length}
         searchQuery={searchQuery}
@@ -321,6 +350,7 @@ export default function App() {
         availableApps={availableApps}
         availableCountries={availableCountries}
         drawerOpen={drawerOpen}
+        onFocusModeChange={setFocusMode}
         onSearchChange={setSearchQuery}
         onCategoryChange={setCategoryFilter}
         onAppFilterChange={setAppFilter}
@@ -334,12 +364,31 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {/* Subtle hint pill when Focus Mode hides all current flows (e.g. only OS/dev apps running) */}
+      {focusMode !== 'all' && visibleGlobeFlows.length === 0 && filteredFlows.length > 0 && (
+        <div className="pointer-events-auto fixed top-[68px] left-1/2 -translate-x-1/2 z-20 hud-glass rounded-full px-3.5 py-1.5 flex items-center gap-2.5 text-xs text-slate-200 border border-sky-400/35 shadow-lg">
+          <span>
+            {focusMode === 'main'
+              ? `No active Browser/Game/Chat transfers (${focusHiddenCount} background/OS flows hidden)`
+              : `No high-rate live byte transfers right now (${focusHiddenCount} idle connections hidden)`}
+          </span>
+          <button
+            onClick={() => setFocusMode('all')}
+            className="px-2 py-0.5 rounded-full bg-sky-500/25 hover:bg-sky-500/40 border border-sky-400/45 text-sky-200 font-semibold text-[11px] cursor-pointer"
+          >
+            Show All ({filteredFlows.length})
+          </button>
+        </div>
+      )}
+
       {/* Right Slide-Over Inspector, Categorized Flows, Traceroute & Privacy Drawer */}
       <InspectorDrawer
         open={drawerOpen}
         activeTab={drawerTab}
-        flows={filteredFlows}
+        flows={focusFilteredFlows}
         visibleFlowCount={visibleGlobeFlows.length}
+        focusMode={focusMode}
+        focusHiddenCount={focusHiddenCount}
         status={ns.status}
         selectedFlow={selectedFlow}
         selectedCableRoute={selectedCableRoute}
@@ -367,6 +416,7 @@ export default function App() {
         onToggleHideApp={handleToggleHideApp}
         onToggleHideCategory={handleToggleHideCategory}
         onShowAllHidden={handleShowAllHidden}
+        onFocusModeChange={setFocusMode}
       />
 
       {/* Bottom-Left Ground Station Card, Path Mode Switcher & Legend + Bottom-Right Zoom Earth Map Controls */}
@@ -436,6 +486,7 @@ export default function App() {
         onSaveHome={handleSaveHome}
         onAutoDetectHome={handleAutoDetectHome}
         onDetectDeviceLocation={handleDetectDeviceLocation}
+        onRetryFullCapture={ns.retryFullCapture}
         onStartPickOnGlobe={() => setPickingHome(true)}
       />
     </main>

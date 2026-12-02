@@ -37,6 +37,7 @@ import type {
   CableRouteInfo,
   ConnectionFlow,
   EngineStatus,
+  FocusMode,
   GroundStation,
   PrivacyReport,
   RouteMode,
@@ -60,6 +61,8 @@ interface InspectorDrawerProps {
   activeTab: DrawerTab;
   flows: ConnectionFlow[];
   visibleFlowCount: number;
+  focusMode: FocusMode;
+  focusHiddenCount: number;
   status: EngineStatus | null;
   selectedFlow: ConnectionFlow | null;
   selectedCableRoute: CableRouteInfo | null;
@@ -82,6 +85,7 @@ interface InspectorDrawerProps {
   onToggleHideApp: (appName: string) => void;
   onToggleHideCategory: (cat: AppCategoryType) => void;
   onShowAllHidden: () => void;
+  onFocusModeChange: (mode: FocusMode) => void;
 }
 
 const DOMAIN_SOURCE_LABELS: Record<string, string> = {
@@ -131,6 +135,8 @@ export function InspectorDrawer({
   activeTab,
   flows,
   visibleFlowCount,
+  focusMode,
+  focusHiddenCount,
   status,
   selectedFlow,
   selectedCableRoute,
@@ -153,6 +159,7 @@ export function InspectorDrawer({
   onToggleHideApp,
   onToggleHideCategory,
   onShowAllHidden,
+  onFocusModeChange,
 }: InspectorDrawerProps) {
   const [groupMode, setGroupMode] = useState<'grouped' | 'flat'>('grouped');
   const [collapsedCategories, setCollapsedCategories] = useState<Set<string>>(() => new Set());
@@ -355,9 +362,16 @@ export function InspectorDrawer({
                               </span>
                             )}
                           </div>
-                          <h3 className="font-display font-semibold text-white text-sm break-all mt-0.5">
-                            {selectedFlow.domain || selectedFlow.org_name || selectedFlow.remote_ip}
-                          </h3>
+                          <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                            {selectedFlow.service_name && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-semibold">
+                                {selectedFlow.service_name}
+                              </span>
+                            )}
+                            <h3 className="font-display font-semibold text-white text-sm break-all">
+                              {selectedFlow.domain || selectedFlow.org_name || selectedFlow.remote_ip}
+                            </h3>
+                          </div>
                           {selectedFlow.connection_role && (
                             <div className="text-[11px] text-slate-400 mt-0.5">
                               Role: <span className="text-slate-200">{selectedFlow.connection_role}</span>
@@ -826,6 +840,22 @@ export function InspectorDrawer({
         {/* TAB 2: CATEGORIZED COLLAPSIBLE APPLICATIONS & FLOWS TREE WITH HIDE/SHOW FILTERS */}
         {activeTab === 'flows' && (
           <div className="space-y-2.5">
+            {/* Focus Mode Quiet Filter Banner */}
+            {focusMode !== 'all' && focusHiddenCount > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-sky-500/10 border border-sky-400/30 px-2.5 py-1.5 text-[11px] text-sky-200">
+                <span className="truncate">
+                  <strong>{focusMode === 'main' ? 'Main Focus' : 'Active Only'}</strong> ·{' '}
+                  {focusHiddenCount} background/OS hidden
+                </span>
+                <button
+                  onClick={() => onFocusModeChange('all')}
+                  className="shrink-0 px-2 py-0.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-[10px] font-semibold text-sky-100 cursor-pointer"
+                >
+                  Show All
+                </button>
+              </div>
+            )}
+
             {/* Compact Flows Toolbar: Grouped/Flat + Quick Hide System + Restore Hidden */}
             <div className="flex flex-wrap items-center justify-between gap-1.5 bg-slate-900/75 border border-slate-800 rounded-xl p-1.5">
               <div className="flex items-center gap-1">
@@ -1045,6 +1075,11 @@ export function InspectorDrawer({
                                           <div className="flex items-center justify-between gap-2">
                                             <div className="flex items-center gap-1.5 min-w-0">
                                               <span className={`w-2 h-2 rounded-full shrink-0 ${badge.dot}`} />
+                                              {flow.service_name && (
+                                                <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[9px] font-semibold shrink-0">
+                                                  {flow.service_name}
+                                                </span>
+                                              )}
                                               <span className="text-[11px] font-semibold text-slate-100 truncate">
                                                 {flow.domain || flow.org_name || flow.remote_ip}
                                               </span>
@@ -1105,8 +1140,13 @@ export function InspectorDrawer({
                       } ${!flow.is_active || isHidden ? 'opacity-50' : ''}`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <span className={`w-2 h-2 rounded-full shrink-0 ${badge.dot}`} />
+                          {flow.service_name && (
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[9px] font-semibold shrink-0">
+                              {flow.service_name}
+                            </span>
+                          )}
                           <span className="text-xs font-semibold text-white truncate">
                             {flow.domain || flow.org_name || flow.remote_ip}
                           </span>

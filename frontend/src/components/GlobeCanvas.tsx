@@ -33,9 +33,11 @@ import {
 } from '../utils/geo';
 import { cableRouteKey } from '../hooks/useCableRoutes';
 import { categoryBadgeStyle, countryFlag, formatBps, formatDistance } from '../utils/format';
+import { buildSolarTerminatorGeoJSON, registerLiveSolarProtocol } from '../utils/solarEarth';
 
 // Point MapLibre GL JS v6 explicitly at its ES module worker bundled in /public
 maplibregl.setWorkerUrl('/maplibre-gl-worker.mjs');
+registerLiveSolarProtocol(maplibregl);
 
 export interface GlobeCanvasHandle {
   flyTo: (lng: number, lat: number, zoom?: number, pitch?: number) => void;
@@ -152,6 +154,18 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
       'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 1, 7, 0],
     },
     sources: {
+      // Real-Time Astronomical Live Day/Night Composite (Esri Daylight + Golden Twilight + NASA Black Marble)
+      'live-solar-earth': {
+        type: 'raster',
+        tiles: ['live-earth://{z}/{x}/{y}'],
+        tileSize: 256,
+        maxzoom: 17,
+        attribution: 'Live Solar · Esri & NASA VIIRS',
+      },
+      'src-solar-terminator': {
+        type: 'geojson',
+        data: buildSolarTerminatorGeoJSON(),
+      },
       'esri-satellite': {
         type: 'raster',
         tiles: [
@@ -231,10 +245,40 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
       },
       // Base maps
       {
+        id: 'layer-live-base',
+        type: 'raster',
+        source: 'live-solar-earth',
+        layout: { visibility: 'visible' },
+        paint: {
+          'raster-brightness-max': 0.96,
+          'raster-contrast': 0.08,
+          'raster-saturation': 0.08,
+        },
+      },
+      {
+        id: 'layer-live-labels',
+        type: 'raster',
+        source: 'esri-labels',
+        layout: { visibility: 'visible' },
+        paint: { 'raster-opacity': 0.78 },
+      },
+      {
+        id: 'solar-terminator-line',
+        type: 'line',
+        source: 'src-solar-terminator',
+        layout: { visibility: 'visible', 'line-cap': 'round' },
+        paint: {
+          'line-color': '#fbbf24',
+          'line-width': 1.4,
+          'line-blur': 2.0,
+          'line-opacity': 0.42,
+        },
+      },
+      {
         id: 'layer-satellite-base',
         type: 'raster',
         source: 'esri-satellite',
-        layout: { visibility: 'visible' },
+        layout: { visibility: 'none' },
         paint: {
           'raster-brightness-max': 0.92,
           'raster-contrast': 0.1,
@@ -245,7 +289,7 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
         id: 'layer-satellite-labels',
         type: 'raster',
         source: 'esri-labels',
-        layout: { visibility: 'visible' },
+        layout: { visibility: 'none' },
         paint: { 'raster-opacity': 0.85 },
       },
       // Upgraded Night Earth Stack: Deep Midnight Esri Canvas + NASA VIIRS Black Marble 500m City Lights + Crisp Labels
@@ -1712,6 +1756,9 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
         }
       };
 
+      toggle('layer-live-base', baseStyle === 'live');
+      toggle('layer-live-labels', baseStyle === 'live');
+      toggle('solar-terminator-line', baseStyle === 'live');
       toggle('layer-satellite-base', baseStyle === 'satellite');
       toggle('layer-satellite-labels', baseStyle === 'satellite');
       toggle('layer-dark-base', baseStyle === 'dark');
@@ -1735,6 +1782,13 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
             'sky-horizon-blend': 0.55,
             'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 1, 7, 0],
           });
+        } else if (baseStyle === 'live') {
+          map.setSky({
+            'sky-color': '#020612',
+            'horizon-color': '#3b82f6',
+            'sky-horizon-blend': 0.48,
+            'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 0.95, 7, 0],
+          });
         } else {
           map.setSky({
             'sky-color': '#040a18',
@@ -1746,6 +1800,30 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
       } catch {
         // ignore if projection doesn't support sky
       }
+    }, [mapLoaded, baseStyle]);
+
+    // 7a. Keep Live Day/Night Solar Terminator & Earth Lighting Updated Every Minute
+    useEffect(() => {
+      const map = mapRef.current;
+      if (!map || !mapLoaded || baseStyle !== 'live') return;
+
+      const refreshSolar = () => {
+        const termSrc = map.getSource('src-solar-terminator') as maplibregl.GeoJSONSource | undefined;
+        termSrc?.setData(buildSolarTerminatorGeoJSON(new Date()));
+      };
+      refreshSolar();
+      const termTimer = window.setInterval(refreshSolar, 60_000);
+      const tileTimer = window.setInterval(() => {
+        const liveSrc = map.getSource('live-solar-earth') as maplibregl.RasterTileSource | undefined;
+        if (liveSrc && typeof liveSrc.setTiles === 'function') {
+          liveSrc.setTiles([`live-earth://{z}/{x}/{y}?t=${Math.floor(Date.now() / 300_000)}`]);
+        }
+      }, 300_000);
+
+      return () => {
+        window.clearInterval(termTimer);
+        window.clearInterval(tileTimer);
+      };
     }, [mapLoaded, baseStyle]);
 
     // 7b. Crosshair cursor & Escape key when Pick-on-Globe Origin mode is active
@@ -1849,9 +1927,16 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
             {hoverCard.kind === 'flow' && hoverCard.flow && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-3">
-                  <span className="font-semibold text-white truncate">
-                    {hoverCard.flow.domain || hoverCard.flow.org_name || hoverCard.flow.remote_ip}
-                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {hoverCard.flow.service_name && (
+                      <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
+                        {hoverCard.flow.service_name}
+                      </span>
+                    )}
+                    <span className="font-semibold text-white truncate">
+                      {hoverCard.flow.domain || hoverCard.flow.org_name || hoverCard.flow.remote_ip}
+                    </span>
+                  </div>
                   <span
                     className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${categoryBadgeStyle(hoverCard.flow.category).bg} ${categoryBadgeStyle(hoverCard.flow.category).text}`}
                   >

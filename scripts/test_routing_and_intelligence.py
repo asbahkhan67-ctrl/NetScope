@@ -20,6 +20,12 @@ if str(ROOT) not in sys.path:
 
 import httpx
 
+from backend.capture.psutil_poller import (
+    PsutilPoller,
+    classify_app_category,
+    infer_service_name,
+)
+from backend.capture.scapy_sniffer import ScapySniffer
 from backend.capture.traceroute import TracerouteRunner
 from backend.enrichment.anycast import (
     is_satellite_asn_or_org,
@@ -394,6 +400,59 @@ def test_satellites() -> None:
     print(f"  PASS: {snap1['count']} live satellites, ISS moved {moved:.1f}km/min, LEO relay {r['slant_km']}km ({r['min_sat_rtt_ms']}ms)!")
 
 
+def test_focus_services_udp_and_ipv6_sniffer() -> None:
+    print("\n[TEST 5b] Service Labeling, Focus Categories, Windows UDP Counter & IPv6 Sniffer...")
+    # 1. Service labeling for user's major apps/tabs
+    svc_cases = [
+        ("chatgpt.com", "OpenAI", "Microsoft Edge", "ChatGPT"),
+        ("cdn.oaistatic.com", "Cloudflare", "Microsoft Edge", "ChatGPT"),
+        ("api.openai.com", "OpenAI", "ChatGPT", "ChatGPT"),
+        ("rr4---sn-4g5e6nze.googlevideo.com", "Google Global Cache", "Microsoft Edge", "YouTube"),
+        ("www.youtube.com", "Google LLC", "Google Chrome", "YouTube"),
+        ("claude.ai", "Anthropic", "Microsoft Edge", "Claude AI"),
+        ("me1-game.riotgames.com", "Riot Games", "League of Legends", "League of Legends"),
+        ("game.lilithgames.com", "Lilith", "Rise of Kingdoms", "Rise of Kingdoms"),
+        ("api.github.com", "GitHub, Inc.", "VS Code", "GitHub"),
+        ("g.whatsapp.net", "Meta", "WhatsApp", "WhatsApp"),
+        ("ap-gew4.spotify.com", "Spotify", "Spotify", "Spotify"),
+        ("ipv6-c001-lhr001-ix.1.oca.nflxvideo.net", "Netflix", "Microsoft Edge", "Netflix"),
+        ("", "OpenAI, L.L.C.", "ChatGPT", "ChatGPT"),
+        ("", "", "Windows System", ""),
+    ]
+    for dom, org, app, expected in svc_cases:
+        got = infer_service_name(domain=dom, org_name=org, app_name=app)
+        assert got == expected, f"infer_service_name({dom}, {org}, {app}) = {got!r}, expected {expected!r}"
+
+    # 2. App category classification (Main vs System/Background)
+    assert classify_app_category("Microsoft Edge", "msedge.exe", "") == "Browsers"
+    assert classify_app_category("ChatGPT", "ChatGPT.exe", "") == "Communication"
+    assert classify_app_category("League of Legends", "League of Legends.exe", "") == "Games"
+    assert classify_app_category("Spotify", "Spotify.exe", "") == "Media"
+    for proc_app, proc_exe in [
+        ("Windows Lock Screen", "LockApp.exe"),
+        ("Microsoft Defender", "MpDefenderCoreService.exe"),
+        ("Edge WebView2", "msedgewebview2.exe"),
+        ("Windows Widgets", "Widgets.exe"),
+        ("Windows Update", "MoUsoCoreWorker.exe"),
+    ]:
+        cat = classify_app_category(proc_app, proc_exe, "")
+        assert cat == "System", f"{proc_exe} should be System, got {cat}"
+
+    # 3. Windows hidden UDP socket counter runs cleanly
+    poller = PsutilPoller()
+    udp_hidden = poller.poll_udp_hidden_count()
+    assert isinstance(udp_hidden, int) and udp_hidden >= 0, f"Invalid udp_hidden count: {udp_hidden}"
+
+    # 4. ScapySniffer global IPv6 direction matching (fixes old IPv6 packet-dropping bug!)
+    sniffer = ScapySniffer()
+    sniffer._host_ips.add("2402:ad80:20:11::1234")
+    assert sniffer.is_host_ip("2402:ad80:0020:0011::1234"), "Canonical IPv6 host IP not recognized!"
+    assert not sniffer.is_host_ip("2606:4700::6810:202f"), "Remote Cloudflare IPv6 falsely marked as local!"
+    assert sniffer.is_host_ip("192.168.1.42"), "Private IPv4 not recognized as local!"
+    assert not sniffer.is_host_ip("104.18.32.47"), "Remote IPv4 falsely marked as local!"
+    print(f"  PASS: Service names, Focus categories, UDP hidden counter ({udp_hidden}) & IPv6 sniffer verified!")
+
+
 async def test_geocoding_and_live_api(check_live: bool) -> None:
     print("\n[TEST 5] Worldwide Geocoding & Reverse Geocoding...")
     hits = await geocode_search("Mianwali")
@@ -415,6 +474,17 @@ async def test_geocoding_and_live_api(check_live: bool) -> None:
         st = (await client.get("/api/status")).json()
         assert st["satellites_loaded"] and st["satellite_count"] >= 80
         assert st["cables_loaded"] and st["cable_count"] > 100
+        assert isinstance(st.get("udp_sockets_hidden"), int) and st["udp_sockets_hidden"] >= 0
+
+        # Verify retry-pcap endpoint responds cleanly and accurately reflects Npcap status
+        retry = (await client.post("/api/capture/retry-pcap")).json()
+        assert "scapy_active" in retry and "message" in retry and isinstance(retry.get("udp_sockets_hidden"), int)
+
+        # Verify flows payload includes service_name field
+        flows_resp = (await client.get("/api/flows")).json()
+        assert "flows" in flows_resp
+        for f in flows_resp["flows"]:
+            assert "service_name" in f, f"Flow missing service_name field: {f.get('flow_id')}"
 
         sats = (await client.get("/api/satellites")).json()
         assert sats["count"] >= 80
@@ -498,6 +568,7 @@ def main() -> int:
     test_anycast_rdns_and_physics()
     test_traceroute_hop_enrichment()
     test_satellites()
+    test_focus_services_udp_and_ipv6_sniffer()
     asyncio.run(test_geocoding_and_live_api(check_live=check_live))
     print("\nALL AUTOMATED TESTS PASSED!")
     return 0

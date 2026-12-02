@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Crosshair,
+  ExternalLink,
   Info,
   Loader2,
   LocateFixed,
   MapPin,
+  RefreshCw,
   Search,
   ShieldCheck,
   X,
@@ -34,6 +36,12 @@ interface HomeSettingsModalProps {
   }) => Promise<void>;
   onAutoDetectHome: () => Promise<HomeLocation | null>;
   onDetectDeviceLocation: () => Promise<DeviceLocationResult | null>;
+  onRetryFullCapture: () => Promise<{
+    scapy_active: boolean;
+    capture_mode: string;
+    udp_sockets_hidden: number;
+    message: string;
+  } | null>;
   onStartPickOnGlobe: () => void;
 }
 
@@ -56,6 +64,7 @@ export function HomeSettingsModal({
   onSaveHome,
   onAutoDetectHome,
   onDetectDeviceLocation,
+  onRetryFullCapture,
   onStartPickOnGlobe,
 }: HomeSettingsModalProps) {
   const [city, setCity] = useState(home.city);
@@ -69,12 +78,26 @@ export function HomeSettingsModal({
   const [detectingDevice, setDetectingDevice] = useState(false);
   const [detectBanner, setDetectBanner] = useState('');
   const [detectWarn, setDetectWarn] = useState(false);
+  const [retryingPcap, setRetryingPcap] = useState(false);
+  const [pcapBanner, setPcapBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Global city search state
   const [cityQuery, setCityQuery] = useState('');
   const [cityResults, setCityResults] = useState<GeocodeResult[]>([]);
   const [searching, setSearching] = useState(false);
 
+  // Clear transient status banners ONLY when the modal opens (not when `home` updates after clicking Detect!)
+  useEffect(() => {
+    if (open) {
+      setDetectBanner('');
+      setDetectWarn(false);
+      setPcapBanner(null);
+      setCityQuery('');
+      setCityResults([]);
+    }
+  }, [open]);
+
+  // Keep form fields synced with persisted home coordinates
   useEffect(() => {
     if (open) {
       setCity(home.city);
@@ -83,11 +106,8 @@ export function HomeSettingsModal({
       setLat(String(home.lat));
       setLng(String(home.lng));
       setAutoDetect(home.auto_detect);
-      setDetectBanner('');
-      setCityQuery('');
-      setCityResults([]);
     }
-  }, [open, home]);
+  }, [open, home.city, home.country, home.country_code, home.lat, home.lng, home.auto_detect]);
 
   // Debounced live worldwide city search (/api/geocode/search)
   useEffect(() => {
@@ -174,6 +194,24 @@ export function HomeSettingsModal({
     }
   };
 
+  const handleRetryPcap = async () => {
+    setRetryingPcap(true);
+    setPcapBanner(null);
+    try {
+      const res = await onRetryFullCapture();
+      if (res) {
+        setPcapBanner({ ok: res.scapy_active, text: res.message });
+      } else {
+        setPcapBanner({
+          ok: false,
+          text: 'Could not reach local NetScope backend to re-check Npcap.',
+        });
+      }
+    } finally {
+      setRetryingPcap(false);
+    }
+  };
+
   const handleSave = async () => {
     const parsedLat = Number(lat);
     const parsedLng = Number(lng);
@@ -255,6 +293,23 @@ export function HomeSettingsModal({
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>Pick Anywhere on 3D Globe</span>
               </button>
+            </div>
+            <div className="text-[10px] text-slate-400 px-1 leading-snug">
+              {home.detected_method === 'device_gps' ? (
+                <span className="text-emerald-300">
+                  Locked via Device GPS/Wi-Fi
+                  {home.accuracy_m ? ` (±${home.accuracy_m} m)` : ''}.
+                </span>
+              ) : (
+                <span>
+                  Currently pinned to{' '}
+                  <strong className="text-slate-200">
+                    {home.city}, {home.country}
+                  </strong>
+                  . Desktop PCs on USB/Ethernet without GPS or fixed Wi-Fi routers stay locked to
+                  your pinned city instead of falling back to an inaccurate ISP IP hub.
+                </span>
+              )}
             </div>
           </div>
 
@@ -424,7 +479,22 @@ export function HomeSettingsModal({
 
               <span className="text-slate-400">Packet Sniffer (Npcap/libpcap)</span>
               <span className={status?.scapy_active ? 'text-emerald-300' : 'text-amber-300'}>
-                {status?.scapy_active ? 'Active (DNS + TLS SNI + UDP)' : 'Standard Fallback Mode'}
+                {status?.scapy_active ? 'Active (IPv4+IPv6 UDP + TLS SNI)' : 'Standard Mode (TCP + OS Cache)'}
+              </span>
+
+              <span className="text-slate-400">Windows UDP Game/QUIC Sockets</span>
+              <span
+                className={
+                  status?.scapy_active
+                    ? 'text-emerald-300 font-mono-tech'
+                    : (status?.udp_sockets_hidden ?? 0) > 0
+                      ? 'text-amber-300 font-mono-tech'
+                      : 'text-slate-300 font-mono-tech'
+                }
+              >
+                {status?.scapy_active
+                  ? 'Captured live via Npcap'
+                  : `${status?.udp_sockets_hidden ?? 0} active (hidden by Windows)`}
               </span>
 
               <span className="text-slate-400">Offline GeoIP City + ASN</span>
@@ -453,9 +523,48 @@ export function HomeSettingsModal({
             </div>
 
             {!status?.scapy_active && (
-              <div className="mt-2 pt-2 border-t border-slate-800 text-[11px] text-amber-200/85 leading-relaxed">
-                Tip: Install <strong>Npcap</strong> (Windows, WinPcap API-compatible mode) to also capture
-                unconnected UDP game server sockets (League of Legends, VALORANT, CS2, Fortnite) and live TLS SNI.
+              <div className="mt-2 pt-2.5 border-t border-slate-800 space-y-2 text-[11px] text-amber-200/90 leading-relaxed">
+                <div>
+                  <strong className="text-amber-300">Why UDP games &amp; YouTube QUIC need Npcap on Windows:</strong>{' '}
+                  Windows&apos;s socket table intentionally hides remote IPs for unconnected UDP sockets
+                  ({status?.udp_sockets_hidden ?? 0} open right now). Installing free{' '}
+                  <a
+                    href="https://npcap.com/#download"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-0.5 text-sky-300 hover:text-sky-200 underline font-semibold"
+                  >
+                    Npcap
+                    <ExternalLink className="w-3 h-3" />
+                  </a>{' '}
+                  unlocks live IPv4 &amp; IPv6 UDP game servers (League of Legends, VALORANT, CS2,
+                  Rise of Kingdoms), YouTube QUIC (UDP/443), and live TLS SNI domains.
+                </div>
+                <div className="text-[10px] text-slate-300/90 bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                  During Npcap setup: check <strong>WinPcap API-compatible Mode</strong> (ON) and
+                  leave <strong>Restrict driver to Administrators only</strong> (OFF).
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleRetryPcap}
+                    disabled={retryingPcap}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${retryingPcap ? 'animate-spin' : ''}`} />
+                    <span>{retryingPcap ? 'Checking Npcap...' : 'Re-check Npcap Now'}</span>
+                  </button>
+                </div>
+                {pcapBanner && (
+                  <div
+                    className={`rounded-lg px-2.5 py-1.5 text-[10px] border ${
+                      pcapBanner.ok
+                        ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                        : 'bg-slate-950/80 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {pcapBanner.text}
+                  </div>
+                )}
               </div>
             )}
           </div>

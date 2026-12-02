@@ -9,14 +9,45 @@ Fails gracefully when Npcap/libpcap or elevated permissions are absent.
 
 from __future__ import annotations
 
+import ipaddress
 import struct
+import sys
 import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
 
-from backend.enrichment.geoip import is_local_or_private
+from backend.config import is_pcap_driver_present
+from backend.enrichment.geoip import is_local_ipv6_lan, is_local_or_private
+
+
+def _normalize_ip(ip_str: str) -> str:
+    clean = ip_str.split("%")[0].strip().lower()
+    if not clean:
+        return ""
+    try:
+        return ipaddress.ip_address(clean).compressed
+    except ValueError:
+        return clean
+
+
+def _collect_host_ips() -> set[str]:
+    """Collect all IPv4 & global/link-local IPv6 addresses assigned to this host's adapters."""
+    ips: set[str] = set()
+    try:
+        import psutil
+        import socket as _sock
+
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.family in (_sock.AF_INET, _sock.AF_INET6) and a.address:
+                    norm = _normalize_ip(a.address)
+                    if norm:
+                        ips.add(norm)
+    except Exception:
+        pass
+    return ips
 
 
 @dataclass
@@ -111,15 +142,36 @@ class ScapySniffer:
         self._ip_domains: dict[str, DomainRecord] = {}
         # (remote_ip, remote_port, proto) -> FlowByteStats
         self._byte_stats: dict[tuple[str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
-        # (local_port, remote_ip, remote_port) -> last_seen timestamp (catches unconnected UDP game flows!)
+        # (local_port, remote_ip, remote_port) -> last_seen timestamp (catches unconnected UDP game & QUIC flows!)
         self._udp_peers: dict[tuple[int, str, int], float] = {}
+        self._host_ips: set[str] = _collect_host_ips()
+        self._host_ips_ts: float = time.time()
+
+    def is_host_ip(self, ip_str: str) -> bool:
+        """Return True if ip_str belongs to this machine (local IPv4/LAN or any assigned global IPv6)."""
+        norm = _normalize_ip(ip_str)
+        if not norm:
+            return False
+        return (norm in self._host_ips) or is_local_or_private(norm) or is_local_ipv6_lan(norm)
 
     def start(self) -> bool:
         if self._thread and self._thread.is_alive():
             return self.active
 
+        # Fast-fail cleanly on Windows when Npcap/WinPcap is not installed (prevents race condition!)
+        if sys.platform == "win32" and not is_pcap_driver_present():
+            self.error_reason = "Npcap not installed (standard TCP/OS mode active)"
+            self.active = False
+            return False
+
         try:
             from scapy.all import conf  # noqa: F401
+            if sys.platform == "win32" and not getattr(conf, "use_pcap", False):
+                # Re-enable libpcap provider if Npcap was installed while NetScope was running
+                try:
+                    conf.use_pcap = True
+                except Exception:
+                    pass
         except Exception as exc:
             self.error_reason = f"Scapy unavailable: {exc}"
             self.active = False
@@ -174,7 +226,7 @@ class ScapySniffer:
                                     if cn and cn != qname:
                                         cnames.append(cn)
                                 elif rtype in (1, 28):  # A or AAAA
-                                    ip_val = str(rdata)
+                                    ip_val = _normalize_ip(str(rdata))
                                     if ip_val and not is_local_or_private(ip_val):
                                         ips.append(ip_val)
 
@@ -203,11 +255,12 @@ class ScapySniffer:
                             raw_bytes = bytes(pkt[Raw].load)
                             if raw_bytes and raw_bytes[0] == 0x16:
                                 sni = parse_tls_client_hello_sni(raw_bytes)
-                                if sni and not is_local_or_private(dst_ip):
+                                dst_key = _normalize_ip(dst_ip)
+                                if sni and dst_key and not is_local_or_private(dst_key):
                                     with self._lock:
-                                        existing = self._ip_domains.get(dst_ip)
+                                        existing = self._ip_domains.get(dst_key)
                                         cnames = existing.cname_chain if existing else []
-                                        self._ip_domains[dst_ip] = DomainRecord(
+                                        self._ip_domains[dst_key] = DomainRecord(
                                             domain=sni,
                                             cname_chain=cnames,
                                             source="tls_sni",
@@ -220,33 +273,43 @@ class ScapySniffer:
                     else:
                         return
 
-                    src_local = is_local_or_private(src_ip)
-                    dst_local = is_local_or_private(dst_ip)
-                    if src_local == dst_local:
-                        return  # Ignore LAN-to-LAN traffic
+                    # Refresh host interface IPv4 + global IPv6 table every 15s so global IPv6 traffic is NEVER dropped!
+                    if (now - self._host_ips_ts) >= 15.0:
+                        self._host_ips = _collect_host_ips()
+                        self._host_ips_ts = now
+
+                    src_norm = _normalize_ip(src_ip)
+                    dst_norm = _normalize_ip(dst_ip)
+                    src_is_me = self.is_host_ip(src_norm)
+                    dst_is_me = self.is_host_ip(dst_norm)
+                    if src_is_me == dst_is_me:
+                        return  # Ignore LAN-to-LAN or transit packets not owned by this host
 
                     with self._lock:
-                        if src_local and not dst_local:
-                            st = self._byte_stats[(dst_ip, dport, l4_proto)]
+                        if src_is_me and not dst_is_me:
+                            st = self._byte_stats[(dst_norm, dport, l4_proto)]
                             st.bytes_sent += pkt_len
                             st.packets_sent += 1
                             st.last_seen = now
-                            if l4_proto == "UDP" and dport not in (53, 123, 137, 138, 1900, 5353):
-                                self._udp_peers[(sport, dst_ip, dport)] = now
-                        elif dst_local and not src_local:
-                            st = self._byte_stats[(src_ip, sport, l4_proto)]
+                            if l4_proto == "UDP" and dport not in (53, 123, 137, 138, 1900, 5353, 5355):
+                                self._udp_peers[(sport, dst_norm, dport)] = now
+                        elif dst_is_me and not src_is_me:
+                            st = self._byte_stats[(src_norm, sport, l4_proto)]
                             st.bytes_recv += pkt_len
                             st.packets_recv += 1
                             st.last_seen = now
-                            if l4_proto == "UDP" and sport not in (53, 123, 137, 138, 1900, 5353):
-                                self._udp_peers[(dport, src_ip, sport)] = now
+                            if l4_proto == "UDP" and sport not in (53, 123, 137, 138, 1900, 5353, 5355):
+                                self._udp_peers[(dport, src_norm, sport)] = now
 
-                # Probe sniffing readiness cleanly
-                self.active = True
-                ready_event.set()
+                def _on_sniff_started() -> None:
+                    self.active = True
+                    self.error_reason = ""
+                    ready_event.set()
+
                 sniff(
                     prn=_handle_packet,
                     store=False,
+                    started_callback=_on_sniff_started,
                     stop_filter=lambda _p: self._stop_event.is_set(),
                 )
             except Exception as exc:
@@ -264,8 +327,9 @@ class ScapySniffer:
         self.active = False
 
     def lookup_domain(self, ip: str) -> Optional[DomainRecord]:
+        key = _normalize_ip(ip)
         with self._lock:
-            return self._ip_domains.get(ip)
+            return self._ip_domains.get(key)
 
     def get_active_udp_peers(self, max_age_sec: float = 15.0) -> list[tuple[int, str, int]]:
         """Return recently observed unconnected UDP flows as (local_port, remote_ip, remote_port)."""
@@ -283,8 +347,9 @@ class ScapySniffer:
         return active
 
     def get_byte_stats(self, remote_ip: str, remote_port: int, protocol: str) -> Optional[FlowByteStats]:
+        key = (_normalize_ip(remote_ip), remote_port, protocol)
         with self._lock:
-            st = self._byte_stats.get((remote_ip, remote_port, protocol))
+            st = self._byte_stats.get(key)
             if not st:
                 return None
             return FlowByteStats(

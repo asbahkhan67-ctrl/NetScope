@@ -22,9 +22,10 @@ export type GeoConfidenceType =
   | 'anycast_edge'
   | 'rtt_physics'
   | 'geoip';
-export type BaseMapStyle = 'satellite' | 'dark' | 'terrain';
+export type BaseMapStyle = 'live' | 'satellite' | 'dark' | 'terrain';
 export type ProjectionMode = 'globe' | 'mercator';
 export type RouteMode = 'auto' | 'subsea' | 'satellite' | 'arcs' | 'hybrid';
+export type FocusMode = 'main' | 'active' | 'all';
 
 export interface GroundStation {
   id: string;
@@ -166,6 +167,7 @@ export interface ConnectionFlow {
   app_name: string;
   app_category?: AppCategoryType;
   connection_role?: string;
+  service_name?: string;
   process_name: string;
   exe_path: string;
   pid: number;
@@ -333,6 +335,7 @@ export interface EngineStatus {
   recording_started_at: number | null;
   demo_mode: boolean;
   lan_skipped_count: number;
+  udp_sockets_hidden?: number;
 }
 
 export interface CablesPayload {

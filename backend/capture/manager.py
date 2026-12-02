@@ -22,6 +22,7 @@ from backend.capture.psutil_poller import (
     classify_app_category,
     infer_app_protocol,
     infer_connection_role,
+    infer_service_name,
 )
 from backend.capture.scapy_sniffer import ScapySniffer
 from backend.capture.traceroute import TracerouteRunner, _extract_ip
@@ -88,6 +89,7 @@ class CaptureManager:
         self.flows: dict[str, ConnectionFlow] = {}
         self.active_traces: dict[str, TracerouteResult] = {}
         self.lan_skipped_count: int = 0
+        self.udp_sockets_hidden: int = 0
         self.demo_mode: bool = False
 
         # Live RTT cache: ip -> (rtt_ms or None, timestamp)
@@ -422,7 +424,17 @@ class CaptureManager:
             recording_started_at=self.recording_started_at,
             demo_mode=self.demo_mode,
             lan_skipped_count=self.lan_skipped_count,
+            udp_sockets_hidden=0 if (self.sniffer.active or self.demo_mode) else self.udp_sockets_hidden,
         )
+
+    async def retry_full_capture(self) -> EngineStatus:
+        """Re-check Npcap/libpcap driver presence and activate Scapy full UDP/SNI capture live."""
+        if not self.sniffer.active and is_pcap_driver_present():
+            self.sniffer.start()
+            if self.traceroute_runner is not None:
+                self.traceroute_runner.scapy_active = self.sniffer.active
+        await self.broadcast(self.get_initial_snapshot())
+        return self.get_status()
 
     def get_privacy_report(self) -> PrivacyReport:
         return compute_privacy_report(self.flows.values())
@@ -948,6 +960,7 @@ class CaptureManager:
                         "bps_out": round(bps_out, 1),
                     },
                     "lan_skipped_count": self.lan_skipped_count,
+                    "udp_sockets_hidden": 0 if (self.sniffer.active or self.demo_mode) else self.udp_sockets_hidden,
                 }
                 if tick_counter % 4 == 0 or added or expired:
                     payload["privacy"] = self.get_privacy_report().model_dump()
@@ -995,6 +1008,12 @@ class CaptureManager:
         # Harvest Windows DNS client cache periodically (off the event loop)
         if tick_counter % 8 == 0:
             await loop.run_in_executor(None, self.dns_fallback.harvest_windows_dns_cache)
+            if not self.sniffer.active:
+                self.udp_sockets_hidden = await loop.run_in_executor(
+                    None, self.poller.poll_udp_hidden_count
+                )
+            else:
+                self.udp_sockets_hidden = 0
 
         raw_samples = await loop.run_in_executor(None, self.poller.poll)
         # When Scapy/Npcap is active, also surface unconnected UDP flows (online games like LoL, Valorant, CS2, Fortnite!)
@@ -1263,6 +1282,12 @@ class CaptureManager:
                 domain=domain,
                 app_name=s.app_name,
             )
+            svc_name = infer_service_name(
+                domain=domain,
+                cname_chain=cnames,
+                org_name=org_name,
+                app_name=s.app_name,
+            )
 
             if existing is None:
                 flow = ConnectionFlow(
@@ -1270,6 +1295,7 @@ class CaptureManager:
                     app_name=s.app_name,
                     app_category=s.app_category,  # type: ignore[arg-type]
                     connection_role=conn_role,
+                    service_name=svc_name,
                     process_name=s.process_name,
                     exe_path=s.exe_path,
                     pid=s.pid,
@@ -1345,6 +1371,7 @@ class CaptureManager:
                 existing.pid = s.pid
                 existing.app_category = s.app_category  # type: ignore[assignment]
                 existing.connection_role = conn_role
+                existing.service_name = svc_name
                 existing.status = s.status
                 if domain:
                     existing.domain = domain

@@ -67,6 +67,12 @@ interface MapControlsProps {
 
 const MAP_STYLES: { id: BaseMapStyle; label: string; desc: string; swatch: string }[] = [
   {
+    id: 'live',
+    label: 'Live Day & Night',
+    desc: 'Real-time Sun daylight + NASA night lights',
+    swatch: 'from-sky-400 via-amber-400/75 to-[#020617]',
+  },
+  {
     id: 'satellite',
     label: 'Satellite Hybrid',
     desc: 'Real Earth imagery + labels',
@@ -389,7 +395,7 @@ export function MapControls({
                 ? 'bg-sky-500/30 text-sky-200'
                 : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
-            title="Switch Map Layer (Satellite / Night / Daylight)"
+            title="Switch Map Layer (Live Day & Night / Satellite / Night / Daylight)"
           >
             <Layers className="w-4 h-4" />
           </button>

@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertTriangle,
   Filter,
   Globe2,
   MapPin,
@@ -12,7 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import type { BandwidthPoint } from '../hooks/useNetScope';
-import type { CategoryType, EngineStatus, HomeLocation, PrivacyReport } from '../types/network';
+import type {
+  CategoryType,
+  EngineStatus,
+  FocusMode,
+  HomeLocation,
+  PrivacyReport,
+} from '../types/network';
 import { countryFlag, formatBps, gradeColor } from '../utils/format';
 
 interface TopHudBarProps {
@@ -25,6 +32,8 @@ interface TopHudBarProps {
   isReplayMode: boolean;
   totalFlows: number;
   visibleFlows: number;
+  focusMode: FocusMode;
+  focusHiddenCount: number;
   trackerCount: number;
   appCount: number;
   searchQuery: string;
@@ -34,6 +43,7 @@ interface TopHudBarProps {
   availableApps: string[];
   availableCountries: string[];
   drawerOpen: boolean;
+  onFocusModeChange: (m: FocusMode) => void;
   onSearchChange: (q: string) => void;
   onCategoryChange: (c: CategoryType | 'all') => void;
   onAppFilterChange: (a: string) => void;
@@ -81,6 +91,8 @@ export function TopHudBar({
   isReplayMode,
   totalFlows,
   visibleFlows,
+  focusMode,
+  focusHiddenCount,
   trackerCount,
   appCount,
   searchQuery,
@@ -90,6 +102,7 @@ export function TopHudBar({
   availableApps,
   availableCountries,
   drawerOpen,
+  onFocusModeChange,
   onSearchChange,
   onCategoryChange,
   onAppFilterChange,
@@ -172,16 +185,58 @@ export function TopHudBar({
         </div>
       </div>
 
-      {/* Center Omnibox Search & Quick Filter Bar */}
+      {/* Center Omnibox Search, Focus Mode & Quick Filter Bar */}
       <div className="pointer-events-auto hud-glass rounded-2xl px-2 py-1.5 flex items-center gap-1.5 min-w-0">
+        {/* Clean Focus Switcher: Main Apps vs Active Data vs All Background */}
+        <div
+          className="flex items-center bg-slate-900/70 rounded-xl p-0.5 border border-slate-800 shrink-0"
+          title="Main shows Browsers, Games, ChatGPT/Communication & Media without Windows/background clutter. Active shows live transferring flows only."
+        >
+          {(
+            [
+              {
+                id: 'main',
+                label: 'Main',
+                active: 'bg-sky-500/25 text-sky-200 border-sky-400/35',
+                tip: `Main user apps only${focusMode === 'main' && focusHiddenCount > 0 ? ` (${focusHiddenCount} background hidden)` : ''}`,
+              },
+              {
+                id: 'active',
+                label: 'Active',
+                active: 'bg-emerald-500/25 text-emerald-200 border-emerald-400/35',
+                tip: 'Only flows actively transferring bytes right now',
+              },
+              {
+                id: 'all',
+                label: 'All',
+                active: 'bg-slate-700/90 text-white border-slate-500/40',
+                tip: 'Show every application including Windows system & developer background connections',
+              },
+            ] as const
+          ).map((mode) => (
+            <button
+              key={mode.id}
+              onClick={() => onFocusModeChange(mode.id)}
+              title={mode.tip}
+              className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer border ${
+                focusMode === mode.id
+                  ? mode.active
+                  : 'text-slate-400 hover:text-slate-200 border-transparent'
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+
         <div className="relative flex items-center">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search flows..."
-            className="w-36 lg:w-44 xl:w-52 bg-slate-900/70 border border-slate-700/60 focus:border-sky-400/70 rounded-xl pl-8 pr-6 py-1.5 text-xs text-slate-100 placeholder-slate-400 outline-none transition-colors"
+            placeholder="Search app, site..."
+            className="w-36 lg:w-44 xl:w-48 bg-slate-900/70 border border-slate-700/60 focus:border-sky-400/70 rounded-xl pl-8 pr-6 py-1.5 text-xs text-slate-100 placeholder-slate-400 outline-none transition-colors"
           />
           {searchQuery && (
             <button
@@ -195,7 +250,7 @@ export function TopHudBar({
         </div>
 
         {/* Category Pills */}
-        <div className="flex items-center bg-slate-900/60 rounded-xl p-0.5 border border-slate-800 shrink-0">
+        <div className="hidden md:flex items-center bg-slate-900/60 rounded-xl p-0.5 border border-slate-800 shrink-0">
           {(
             [
               { id: 'all', label: 'All', active: 'bg-slate-700/90 text-white' },
@@ -207,7 +262,7 @@ export function TopHudBar({
             <button
               key={pill.id}
               onClick={() => onCategoryChange(pill.id)}
-              className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`px-1.5 lg:px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
                 categoryFilter === pill.id
                   ? pill.active
                   : 'text-slate-400 hover:text-slate-200'
@@ -219,7 +274,7 @@ export function TopHudBar({
         </div>
 
         {/* App Selector */}
-        <div className="hidden xl:flex items-center relative">
+        <div className="hidden 2xl:flex items-center relative">
           <Filter className="w-3 h-3 text-slate-400 absolute left-2 pointer-events-none" />
           <select
             value={appFilter}
@@ -241,7 +296,7 @@ export function TopHudBar({
           <select
             value={countryFilter}
             onChange={(e) => onCountryFilterChange(e.target.value)}
-            className="bg-slate-900/70 border border-slate-700/60 rounded-xl px-2 py-1.5 text-[11px] text-slate-200 outline-none cursor-pointer max-w-[125px]"
+            className="bg-slate-900/70 border border-slate-700/60 rounded-xl px-2 py-1.5 text-[11px] text-slate-200 outline-none cursor-pointer max-w-[120px]"
             title="Filter by server country"
           >
             <option value="">All Countries</option>
@@ -269,8 +324,22 @@ export function TopHudBar({
         )}
       </div>
 
-      {/* Right Action Cluster: Privacy Grade, Demo Mode, Inspector Toggle, Settings */}
+      {/* Right Action Cluster: UDP Diagnostics Chip, Privacy Grade, Demo Mode, Inspector Toggle, Settings */}
       <div className="pointer-events-auto hud-glass rounded-2xl px-2 py-1.5 flex items-center gap-1.5 shrink-0">
+        {!isReplayMode &&
+          !status?.demo_mode &&
+          !status?.scapy_active &&
+          (status?.udp_sockets_hidden ?? 0) > 0 && (
+            <button
+              onClick={onOpenSettings}
+              className="hidden md:flex items-center gap-1 px-2 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[11px] font-medium transition-colors cursor-pointer shrink-0"
+              title={`Windows hides ${status?.udp_sockets_hidden} active UDP game/QUIC socket destinations until Npcap is installed. Click for 1-minute setup.`}
+            >
+              <AlertTriangle className="w-3 h-3 text-amber-300 shrink-0" />
+              <span className="font-mono-tech">UDP·{status?.udp_sockets_hidden}</span>
+            </button>
+          )}
+
         <button
           onClick={onOpenPrivacy}
           className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer hover:brightness-110 ${gradeColor(privacy.overall_grade)}`}
@@ -315,7 +384,7 @@ export function TopHudBar({
 
         <button
           onClick={onOpenSettings}
-          className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 text-slate-200 border border-slate-700/60 hover:text-white hover:border-sky-400/50 transition-colors cursor-pointer text-xs max-w-[165px]"
+          className="hidden xl:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 text-slate-200 border border-slate-700/60 hover:text-white hover:border-sky-400/50 transition-colors cursor-pointer text-xs max-w-[140px]"
           title={`Origin: ${home.city}, ${home.country}${home.isp ? ` (${home.isp})` : ''} — Click to auto-detect or pick anywhere on Earth`}
         >
           <MapPin className="w-3.5 h-3.5 text-sky-400 shrink-0" />

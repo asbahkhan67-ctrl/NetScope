@@ -172,9 +172,22 @@ export function useNetScope() {
                 return next;
               });
             }
-            if (typeof msg.lan_skipped_count === 'number') {
+            if (
+              typeof msg.lan_skipped_count === 'number' ||
+              typeof msg.udp_sockets_hidden === 'number'
+            ) {
               setStatus((prev) =>
-                prev ? { ...prev, lan_skipped_count: msg.lan_skipped_count } : prev,
+                prev
+                  ? {
+                      ...prev,
+                      ...(typeof msg.lan_skipped_count === 'number'
+                        ? { lan_skipped_count: msg.lan_skipped_count }
+                        : {}),
+                      ...(typeof msg.udp_sockets_hidden === 'number'
+                        ? { udp_sockets_hidden: msg.udp_sockets_hidden }
+                        : {}),
+                    }
+                  : prev,
               );
             }
           } else if (msg.type === 'traceroute_update' && msg.trace) {
@@ -507,6 +520,37 @@ export function useNetScope() {
     [],
   );
 
+  const retryFullCapture = useCallback(async (): Promise<{
+    scapy_active: boolean;
+    capture_mode: string;
+    udp_sockets_hidden: number;
+    message: string;
+  } | null> => {
+    try {
+      const res = await fetch('/api/capture/retry-pcap', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                scapy_active: Boolean(data.scapy_active),
+                capture_mode: data.capture_mode || prev.capture_mode,
+                udp_sockets_hidden:
+                  typeof data.udp_sockets_hidden === 'number'
+                    ? data.udp_sockets_hidden
+                    : prev.udp_sockets_hidden,
+              }
+            : prev,
+        );
+        return data;
+      }
+    } catch {
+      // ignore offline transient
+    }
+    return null;
+  }, []);
+
   return {
     connected,
     status,
@@ -540,6 +584,7 @@ export function useNetScope() {
     autoDetectHome,
     detectDeviceLocation,
     setHomeByCoordinates,
+    retryFullCapture,
     refreshSessions: fetchSessions,
   };
 }
