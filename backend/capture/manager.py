@@ -24,6 +24,11 @@ from backend.capture.psutil_poller import (
     infer_connection_role,
     infer_service_name,
 )
+from backend.capture.native_capture import (
+    NativeKernelCapture,
+    can_request_elevation,
+    get_linux_setcap_command,
+)
 from backend.capture.scapy_sniffer import ScapySniffer
 from backend.capture.traceroute import TracerouteRunner, _extract_ip
 from backend.config import (
@@ -81,6 +86,7 @@ class CaptureManager:
         self.ground_stations = GroundStationRegistry()
         self.satellite_tracker = SatelliteTracker()
         self.poller = PsutilPoller()
+        self.native_capture = NativeKernelCapture()
         self.sniffer = ScapySniffer()
         self.dns_fallback = DnsFallbackResolver()
         self.traceroute_runner: Optional[TracerouteRunner] = None
@@ -196,16 +202,23 @@ class CaptureManager:
         coros = [cb(message) for cb in list(self._subscribers)]
         await asyncio.gather(*coros, return_exceptions=True)
 
+    @property
+    def full_capture_active(self) -> bool:
+        """True whenever zero-driver OS kernel capture (Windows ETW / Linux AF_PACKET) OR Scapy/Npcap is active."""
+        return self.native_capture.active or self.sniffer.active
+
     async def start(self) -> None:
         if self._running:
             return
         self._running = True
 
-        # Start Scapy passive sniffer if driver available (gracefully falls back if not)
-        if is_pcap_driver_present():
+        # Tier 1 (Zero-Driver Native Kernel Capture): Windows ETW (when Admin) or Linux AF_PACKET (when root/CAP_NET_RAW)
+        self.native_capture.start()
+        # Tier 2 (Optional fallback): Scapy/Npcap if already installed with non-admin access
+        if not self.native_capture.active and is_pcap_driver_present():
             self.sniffer.start()
         self.traceroute_runner = TracerouteRunner(
-            geoip=self.geoip, scapy_active=self.sniffer.active
+            geoip=self.geoip, scapy_active=self.full_capture_active
         )
 
         # Auto-detect home city & live Cloudflare BGP PoP in background (privacy-safe)
@@ -368,6 +381,7 @@ class CaptureManager:
                 await self._poll_task
             except asyncio.CancelledError:
                 pass
+        self.native_capture.stop()
         self.sniffer.stop()
         self.geoip.close()
 
@@ -397,18 +411,35 @@ class CaptureManager:
         return self.demo_mode
 
     def get_status(self) -> EngineStatus:
-        mode = "demo" if self.demo_mode else ("full_pcap" if self.sniffer.active else "standard")
+        plat = get_platform_name()
+        if self.demo_mode:
+            mode = "demo"
+            engine = "demo"
+        elif self.native_capture.active:
+            mode = "full_kernel"
+            engine = self.native_capture.engine_name or "native_kernel"
+        elif self.sniffer.active:
+            mode = "full_pcap"
+            engine = "scapy_pcap"
+        else:
+            mode = "standard"
+            engine = "standard"
+
         cf_city = ""
         if self.home.cf_colo:
             info = pop_info(self.home.cf_colo)
             if info:
                 cf_city = f"{info[0]}, {info[1]}"
         return EngineStatus(
-            platform=get_platform_name(),
+            platform=plat,
             capture_mode=mode,
+            capture_engine=engine,
             pcap_driver_present=is_pcap_driver_present(),
             scapy_active=self.sniffer.active,
+            native_capture_active=self.native_capture.active,
             is_admin=is_admin_user(),
+            can_elevate=can_request_elevation(),
+            linux_setcap_cmd=get_linux_setcap_command() if plat == "linux" else "",
             geoip_city_loaded=self.geoip.city_loaded,
             geoip_asn_loaded=self.geoip.asn_loaded,
             trackers_loaded=self.classifier.loaded_from_file,
@@ -424,15 +455,17 @@ class CaptureManager:
             recording_started_at=self.recording_started_at,
             demo_mode=self.demo_mode,
             lan_skipped_count=self.lan_skipped_count,
-            udp_sockets_hidden=0 if (self.sniffer.active or self.demo_mode) else self.udp_sockets_hidden,
+            udp_sockets_hidden=0 if (self.full_capture_active or self.demo_mode) else self.udp_sockets_hidden,
         )
 
     async def retry_full_capture(self) -> EngineStatus:
-        """Re-check Npcap/libpcap driver presence and activate Scapy full UDP/SNI capture live."""
-        if not self.sniffer.active and is_pcap_driver_present():
+        """Re-check zero-driver kernel capture (Windows ETW / Linux AF_PACKET) and optional Npcap/libpcap live."""
+        if not self.native_capture.active:
+            self.native_capture.start()
+        if not self.full_capture_active and is_pcap_driver_present():
             self.sniffer.start()
-            if self.traceroute_runner is not None:
-                self.traceroute_runner.scapy_active = self.sniffer.active
+        if self.traceroute_runner is not None:
+            self.traceroute_runner.scapy_active = self.full_capture_active
         await self.broadcast(self.get_initial_snapshot())
         return self.get_status()
 
@@ -1008,7 +1041,7 @@ class CaptureManager:
         # Harvest Windows DNS client cache periodically (off the event loop)
         if tick_counter % 8 == 0:
             await loop.run_in_executor(None, self.dns_fallback.harvest_windows_dns_cache)
-            if not self.sniffer.active:
+            if not self.full_capture_active:
                 self.udp_sockets_hidden = await loop.run_in_executor(
                     None, self.poller.poll_udp_hidden_count
                 )
@@ -1016,20 +1049,31 @@ class CaptureManager:
                 self.udp_sockets_hidden = 0
 
         raw_samples = await loop.run_in_executor(None, self.poller.poll)
-        # When Scapy/Npcap is active, also surface unconnected UDP flows (online games like LoL, Valorant, CS2, Fortnite!)
-        if self.sniffer.active:
-            udp_peers = self.sniffer.get_active_udp_peers(max_age_sec=15.0)
-            if udp_peers:
+        # When native OS kernel capture (Windows ETW / Linux AF_PACKET) OR Scapy/Npcap is active,
+        # surface live unconnected UDP flows (LoL, Valorant, CS2, Rise of Kingdoms, YouTube QUIC!)
+        if self.full_capture_active:
+            udp_peers_with_pid: list[tuple[int, str, int, int]] = []
+            if self.native_capture.active:
+                udp_peers_with_pid.extend(self.native_capture.get_active_udp_peers(max_age_sec=15.0))
+            if self.sniffer.active:
+                for lport, rip, rport in self.sniffer.get_active_udp_peers(max_age_sec=15.0):
+                    udp_peers_with_pid.append((lport, rip, rport, 0))
+
+            if udp_peers_with_pid:
                 udp_port_map = await loop.run_in_executor(None, self.poller.poll_udp_port_map)
                 existing_keys = {s.flow_id for s in raw_samples}
-                for lport, rip, rport in udp_peers:
+                for lport, rip, rport, kernel_pid in udp_peers_with_pid:
                     if is_local_or_private(rip) or is_local_ipv6_lan(rip):
                         continue
-                    proc_info = udp_port_map.get(lport)
-                    if proc_info:
-                        pid, pname, app_name, exe_path = proc_info
+                    if kernel_pid > 0:
+                        pname, app_name, exe_path = self.poller.resolve_pid(kernel_pid)
+                        pid = kernel_pid
                     else:
-                        pid, pname, app_name, exe_path = 0, "udp-flow", "UDP Game / Media", ""
+                        proc_info = udp_port_map.get(lport)
+                        if proc_info:
+                            pid, pname, app_name, exe_path = proc_info
+                        else:
+                            pid, pname, app_name, exe_path = 0, "udp-flow", "UDP Game / Media", ""
                     fid = f"{app_name}|UDP|{rip}:{rport}"
                     if fid in existing_keys:
                         continue
@@ -1082,7 +1126,7 @@ class CaptureManager:
         pid_io_deltas: dict[int, int] = {}
         pid_flow_counts: dict[int, int] = {}
         eligible_flows_n = 0
-        if not self.sniffer.active and public_samples:
+        if not self.full_capture_active and public_samples:
             eligible_pids: set[int] = set()
             for s in public_samples:
                 if s.status in ("ESTABLISHED", "ACTIVE", "CONNECTED"):
@@ -1110,7 +1154,7 @@ class CaptureManager:
             domain_source = "unknown"
             raw_ptr_host = ""
 
-            scapy_rec = self.sniffer.lookup_domain(s.remote_ip)
+            scapy_rec = self.native_capture.lookup_domain(s.remote_ip) or self.sniffer.lookup_domain(s.remote_ip)
             fb_rec = self.dns_fallback.lookup(s.remote_ip)
             if fb_rec and fb_rec.raw_ptr:
                 raw_ptr_host = fb_rec.raw_ptr
@@ -1201,7 +1245,10 @@ class CaptureManager:
 
             # Byte / throughput telemetry
             existing = self.flows.get(s.flow_id)
-            scapy_stats = self.sniffer.get_byte_stats(s.remote_ip, s.remote_port, s.protocol)
+            scapy_stats = (
+                self.native_capture.get_byte_stats(s.remote_ip, s.remote_port, s.protocol)
+                or self.sniffer.get_byte_stats(s.remote_ip, s.remote_port, s.protocol)
+            )
             if scapy_stats is not None:
                 b_sent = scapy_stats.bytes_sent
                 b_recv = scapy_stats.bytes_recv

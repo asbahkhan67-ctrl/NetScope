@@ -317,9 +317,13 @@ export interface ReplayFrame {
 export interface EngineStatus {
   platform: string;
   capture_mode: string;
+  capture_engine?: string;
   pcap_driver_present: boolean;
   scapy_active: boolean;
+  native_capture_active?: boolean;
   is_admin: boolean;
+  can_elevate?: boolean;
+  linux_setcap_cmd?: string;
   geoip_city_loaded: boolean;
   geoip_asn_loaded: boolean;
   trackers_loaded: boolean;

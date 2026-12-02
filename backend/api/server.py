@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
@@ -18,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.capture.manager import CaptureManager
+from backend.capture.native_capture import request_elevated_relaunch
 from backend.config import FRONTEND_DIST_DIR
 from backend.enrichment.geoip import geocode_search, reverse_geocode
 from backend.models import HomeLocation
@@ -235,23 +237,71 @@ async def detect_device_home():
 
 @app.post("/api/capture/retry-pcap")
 async def retry_pcap_capture():
-    """Re-probe Npcap/libpcap and activate live UDP + TLS-SNI sniffing without restarting."""
+    """Re-probe built-in OS kernel capture (Windows ETW / Linux AF_PACKET) and optional Npcap/libpcap live."""
     status = await manager.retry_full_capture()
     payload = status.model_dump()
-    if status.scapy_active:
+    if status.native_capture_active:
+        eng_label = (
+            "Windows Built-in Kernel ETW (Zero Npcap)"
+            if status.capture_engine == "windows_etw"
+            else "Linux Built-in AF_PACKET Kernel Capture"
+        )
         payload["message"] = (
-            "Npcap Full Packet Capture is active! Tracking live IPv4 + IPv6 UDP game servers, "
+            f"{eng_label} is active! Tracking live IPv4 + IPv6 UDP games, YouTube QUIC (UDP/443), and live DNS."
+        )
+    elif status.scapy_active:
+        payload["message"] = (
+            "Optional Npcap/libpcap Packet Capture is active! Tracking live IPv4 + IPv6 UDP game servers, "
             "YouTube QUIC (UDP/443), and TLS SNI domains."
         )
+    elif status.platform == "linux":
+        payload["message"] = (
+            f"Standard non-root mode ({status.udp_sockets_hidden} unconnected UDP sockets). "
+            "Click 'Unlock Live UDP' (pkexec) or run the one-line setcap command for permanent non-root capture."
+        )
     elif status.pcap_driver_present:
-        err = manager.sniffer.error_reason or "reinstall with Admin-only OFF and WinPcap-compatible ON"
-        payload["message"] = f"Npcap driver detected, but sniffer could not attach ({err})."
+        err = manager.sniffer.error_reason or "check permissions or click Unlock Live UDP"
+        payload["message"] = f"Standard mode active ({err}). Click 'Unlock Live UDP' for built-in Windows Kernel ETW."
     else:
         payload["message"] = (
-            f"Npcap is not installed yet ({status.udp_sockets_hidden} Windows UDP sockets remain hidden). "
-            "Install Npcap from npcap.com/#download, then click Re-check."
+            f"Standard user mode ({status.udp_sockets_hidden} Windows UDP sockets hidden). "
+            "Click 'Unlock Live UDP' above to activate built-in Windows Kernel ETW — zero Npcap needed."
         )
     return payload
+
+
+@app.post("/api/capture/elevate")
+async def elevate_capture():
+    """
+    User-initiated optional OS elevation (Windows UAC / Linux pkexec) to unlock built-in
+    zero-driver kernel UDP capture (Windows ETW / Linux AF_PACKET).
+    """
+    if manager.full_capture_active:
+        return {
+            "elevated": True,
+            "restarting": False,
+            "message": "Full live UDP kernel capture is already active!",
+            "status": manager.get_status().model_dump(),
+        }
+
+    launched, msg = await asyncio.get_running_loop().run_in_executor(None, request_elevated_relaunch)
+    if launched:
+        async def _graceful_handoff() -> None:
+            await asyncio.sleep(0.7)
+            try:
+                await manager.stop()
+            except Exception:
+                pass
+            os._exit(0)
+
+        asyncio.create_task(_graceful_handoff())
+
+    return {
+        "elevated": launched,
+        "restarting": launched,
+        "message": msg,
+        "status": manager.get_status().model_dump(),
+    }
 
 
 @app.get("/api/geocode/search")

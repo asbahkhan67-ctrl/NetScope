@@ -20,6 +20,14 @@ if str(ROOT) not in sys.path:
 
 import httpx
 
+from backend.capture.native_capture import (
+    NativeKernelCapture,
+    get_linux_setcap_command,
+    parse_dns_wire_response,
+    parse_ethernet_ip_frame,
+    parse_windows_etw_dns_event,
+    parse_windows_etw_network_event,
+)
 from backend.capture.psutil_poller import (
     PsutilPoller,
     classify_app_category,
@@ -453,6 +461,86 @@ def test_focus_services_udp_and_ipv6_sniffer() -> None:
     print(f"  PASS: Service names, Focus categories, UDP hidden counter ({udp_hidden}) & IPv6 sniffer verified!")
 
 
+def test_cross_platform_native_kernel_capture() -> None:
+    print("\n[TEST 5c] Zero-Driver Windows ETW & Linux AF_PACKET Native Capture Parsers...")
+    import ipaddress
+    import struct
+
+    # 1. Windows ETW UDPv4 Send (ID 42): League of Legends UDP/5119 from PID 4321
+    daddr_v4 = ipaddress.IPv4Address("104.160.131.3").packed
+    saddr_v4 = ipaddress.IPv4Address("192.168.1.42").packed
+    etw_udp4_out = struct.pack("<II", 4321, 188) + daddr_v4 + saddr_v4 + struct.pack("!HH", 5119, 54321)
+    ev = parse_windows_etw_network_event(42, etw_udp4_out)
+    assert ev is not None and ev.protocol == "UDP" and ev.direction == "out"
+    assert ev.pid == 4321 and ev.size == 188 and ev.remote_ip == "104.160.131.3" and ev.remote_port == 5119 and ev.local_port == 54321
+
+    # 2. Windows ETW UDPv4 Recv (ID 43): saddr/sport is REMOTE, daddr/dport is LOCAL
+    etw_udp4_in = struct.pack("<II", 4321, 312) + saddr_v4 + daddr_v4 + struct.pack("!HH", 54321, 5119)
+    ev_in = parse_windows_etw_network_event(43, etw_udp4_in)
+    assert ev_in is not None and ev_in.direction == "in" and ev_in.remote_ip == "104.160.131.3" and ev_in.remote_port == 5119 and ev_in.local_port == 54321
+
+    # 3. Windows ETW UDPv6 Send (ID 58): YouTube QUIC UDP/443 over IPv6
+    daddr_v6 = ipaddress.IPv6Address("2606:4700::6810:202f").packed
+    saddr_v6 = ipaddress.IPv6Address("2402:ad80:20:11::1234").packed
+    etw_udp6_out = struct.pack("<II", 8899, 1280) + daddr_v6 + saddr_v6 + struct.pack("!HH", 443, 61001)
+    ev6 = parse_windows_etw_network_event(58, etw_udp6_out)
+    assert ev6 is not None and ev6.protocol == "UDP" and ev6.pid == 8899 and ev6.remote_ip == "2606:4700::6810:202f" and ev6.remote_port == 443
+
+    # 4. Windows ETW IPv4-mapped IPv6 unwrapping + LAN packet filtering
+    mapped_v6 = ipaddress.IPv6Address("::ffff:142.250.185.142").packed
+    ev_map = parse_windows_etw_network_event(27, struct.pack("<II", 900, 512) + saddr_v6 + mapped_v6 + struct.pack("!HH", 55000, 443))
+    assert ev_map is not None and ev_map.protocol == "TCP" and ev_map.remote_ip == "142.250.185.142"
+    lan_v4 = ipaddress.IPv4Address("192.168.1.1").packed
+    assert parse_windows_etw_network_event(42, struct.pack("<II", 10, 64) + lan_v4 + saddr_v4 + struct.pack("!HH", 53, 50000)) is None
+
+    # 5. Windows ETW DNS-Client Event 3008 (UTF-16LE QueryName + CNAME + IPv4-mapped + IPv6)
+    dns_ud = (
+        "chatgpt.com\x00".encode("utf-16-le")
+        + struct.pack("<IQI", 1, 0, 0)
+        + "type: 5 chatgpt.com.cdn.cloudflare.net;::ffff:104.18.32.47;2606:4700::6812:202f;\x00".encode("utf-16-le")
+    )
+    dns_res = parse_windows_etw_dns_event(dns_ud)
+    assert dns_res is not None
+    qname, ips, cnames = dns_res
+    assert qname == "chatgpt.com" and "104.18.32.47" in ips and "2606:4700::6812:202f" in ips
+    assert "chatgpt.com.cdn.cloudflare.net" in cnames
+
+    # 6. Linux AF_PACKET Ethernet + 802.1Q VLAN + IPv4 UDP Game Packet
+    eth_vlan = b"\xaa" * 6 + b"\xbb" * 6 + struct.pack("!HHH", 0x8100, 100, 0x0800)
+    udp_hdr = struct.pack("!HHHH", 54321, 5119, 16, 0) + b"GAMEPING"
+    ip4_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp_hdr), 1, 0, 64, 17, 0, saddr_v4, daddr_v4)
+    lx_ev = parse_ethernet_ip_frame(eth_vlan + ip4_hdr + udp_hdr, {"192.168.1.42"})
+    assert lx_ev is not None and lx_ev.protocol == "UDP" and lx_ev.direction == "out"
+    assert lx_ev.remote_ip == "104.160.131.3" and lx_ev.remote_port == 5119 and lx_ev.local_port == 54321
+
+    # 7. Linux AF_PACKET Ethernet + IPv6 UDP QUIC Packet (global IPv6 host matching!)
+    eth_v6 = b"\xaa" * 6 + b"\xbb" * 6 + struct.pack("!H", 0x86DD)
+    udp6_hdr = struct.pack("!HHHH", 61001, 443, 16, 0) + b"QUICDATA"
+    ip6_hdr = struct.pack("!IHBB16s16s", 0x60000000, len(udp6_hdr), 17, 64, saddr_v6, daddr_v6)
+    lx_v6 = parse_ethernet_ip_frame(eth_v6 + ip6_hdr + udp6_hdr, {"2402:ad80:20:11::1234"})
+    assert lx_v6 is not None and lx_v6.protocol == "UDP" and lx_v6.direction == "out"
+    assert lx_v6.remote_ip == "2606:4700::6810:202f" and lx_v6.remote_port == 443
+
+    # 8. Linux RFC 1035 DNS Wire Response with compression pointer (0xC00C)
+    dns_wire = (
+        struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+        + b"\x07youtube\x03com\x00" + struct.pack("!HH", 1, 1)
+        + b"\xc0\x0c" + struct.pack("!HHIH4s", 1, 1, 300, 4, ipaddress.IPv4Address("142.250.185.142").packed)
+    )
+    wire_res = parse_dns_wire_response(dns_wire)
+    assert wire_res is not None and wire_res[0] == "youtube.com" and "142.250.185.142" in wire_res[1]
+
+    # 9. NativeKernelCapture state tracking + setcap helper
+    cap = NativeKernelCapture()
+    cap._record_event(ev, time.time())
+    peers = cap.get_active_udp_peers()
+    assert len(peers) == 1 and peers[0] == (54321, "104.160.131.3", 5119, 4321)
+    st = cap.get_byte_stats("104.160.131.3", 5119, "UDP")
+    assert st is not None and st.bytes_sent == 188
+    assert "setcap cap_net_raw" in get_linux_setcap_command()
+    print("  PASS: Windows ETW (IPv4/IPv6/DNS) & Linux AF_PACKET (VLAN/IPv4/IPv6/DNS) parsers verified!")
+
+
 async def test_geocoding_and_live_api(check_live: bool) -> None:
     print("\n[TEST 5] Worldwide Geocoding & Reverse Geocoding...")
     hits = await geocode_search("Mianwali")
@@ -475,6 +563,7 @@ async def test_geocoding_and_live_api(check_live: bool) -> None:
         assert st["satellites_loaded"] and st["satellite_count"] >= 80
         assert st["cables_loaded"] and st["cable_count"] > 100
         assert isinstance(st.get("udp_sockets_hidden"), int) and st["udp_sockets_hidden"] >= 0
+        assert "native_capture_active" in st and "capture_engine" in st and "can_elevate" in st
 
         # Verify retry-pcap endpoint responds cleanly and accurately reflects Npcap status
         retry = (await client.post("/api/capture/retry-pcap")).json()
@@ -569,6 +658,7 @@ def main() -> int:
     test_traceroute_hop_enrichment()
     test_satellites()
     test_focus_services_udp_and_ipv6_sniffer()
+    test_cross_platform_native_kernel_capture()
     asyncio.run(test_geocoding_and_live_api(check_live=check_live))
     print("\nALL AUTOMATED TESTS PASSED!")
     return 0

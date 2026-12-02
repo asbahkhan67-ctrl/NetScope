@@ -496,6 +496,10 @@ class PsutilPoller:
                 deltas[pid] = 0
         return deltas
 
+    def resolve_pid(self, pid: int) -> tuple[str, str, str]:
+        """Public helper to resolve a PID into (process_name, friendly_app_name, exe_path)."""
+        return self._resolve_process(pid)
+
     def poll_udp_port_map(self) -> dict[int, tuple[int, str, str, str]]:
         """Map local bound UDP ports (even unconnected game sockets!) to (pid, process_name, app_name, exe_path)."""
         port_map: dict[int, tuple[int, str, str, str]] = {}

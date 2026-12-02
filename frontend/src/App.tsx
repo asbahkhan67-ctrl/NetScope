@@ -487,6 +487,7 @@ export default function App() {
         onAutoDetectHome={handleAutoDetectHome}
         onDetectDeviceLocation={handleDetectDeviceLocation}
         onRetryFullCapture={ns.retryFullCapture}
+        onElevateCapture={ns.elevateCapture}
         onStartPickOnGlobe={() => setPickingHome(true)}
       />
     </main>

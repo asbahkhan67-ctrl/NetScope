@@ -112,13 +112,16 @@ export function TopHudBar({
   onToggleDemo,
   onOpenSettings,
 }: TopHudBarProps) {
+  const fullCaptureActive = Boolean(status?.native_capture_active || status?.scapy_active);
   const modeLabel = isReplayMode
     ? 'REPLAY'
     : status?.demo_mode
       ? 'DEMO'
-      : status?.scapy_active
-        ? 'NPCAP LIVE'
-        : 'LIVE';
+      : status?.native_capture_active
+        ? 'KERNEL LIVE'
+        : status?.scapy_active
+          ? 'NPCAP LIVE'
+          : 'LIVE';
 
   const modeBadgeClass = isReplayMode
     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
@@ -328,12 +331,12 @@ export function TopHudBar({
       <div className="pointer-events-auto hud-glass rounded-2xl px-2 py-1.5 flex items-center gap-1.5 shrink-0">
         {!isReplayMode &&
           !status?.demo_mode &&
-          !status?.scapy_active &&
+          !fullCaptureActive &&
           (status?.udp_sockets_hidden ?? 0) > 0 && (
             <button
               onClick={onOpenSettings}
               className="hidden md:flex items-center gap-1 px-2 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[11px] font-medium transition-colors cursor-pointer shrink-0"
-              title={`Windows hides ${status?.udp_sockets_hidden} active UDP game/QUIC socket destinations until Npcap is installed. Click for 1-minute setup.`}
+              title={`${status?.udp_sockets_hidden} active UDP game/QUIC sockets are hidden in non-Admin mode. Click to unlock built-in OS kernel UDP capture (zero Npcap needed).`}
             >
               <AlertTriangle className="w-3 h-3 text-amber-300 shrink-0" />
               <span className="font-mono-tech">UDP·{status?.udp_sockets_hidden}</span>

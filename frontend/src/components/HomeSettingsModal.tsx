@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Crosshair,
   ExternalLink,
   Info,
@@ -10,7 +12,9 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Terminal,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   DeviceLocationResult,
@@ -38,8 +42,15 @@ interface HomeSettingsModalProps {
   onDetectDeviceLocation: () => Promise<DeviceLocationResult | null>;
   onRetryFullCapture: () => Promise<{
     scapy_active: boolean;
+    native_capture_active?: boolean;
     capture_mode: string;
+    capture_engine?: string;
     udp_sockets_hidden: number;
+    message: string;
+  } | null>;
+  onElevateCapture: () => Promise<{
+    elevated: boolean;
+    restarting: boolean;
     message: string;
   } | null>;
   onStartPickOnGlobe: () => void;
@@ -65,6 +76,7 @@ export function HomeSettingsModal({
   onAutoDetectHome,
   onDetectDeviceLocation,
   onRetryFullCapture,
+  onElevateCapture,
   onStartPickOnGlobe,
 }: HomeSettingsModalProps) {
   const [city, setCity] = useState(home.city);
@@ -79,6 +91,8 @@ export function HomeSettingsModal({
   const [detectBanner, setDetectBanner] = useState('');
   const [detectWarn, setDetectWarn] = useState(false);
   const [retryingPcap, setRetryingPcap] = useState(false);
+  const [elevating, setElevating] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const [pcapBanner, setPcapBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Global city search state
@@ -200,17 +214,47 @@ export function HomeSettingsModal({
     try {
       const res = await onRetryFullCapture();
       if (res) {
-        setPcapBanner({ ok: res.scapy_active, text: res.message });
+        setPcapBanner({
+          ok: Boolean(res.native_capture_active || res.scapy_active),
+          text: res.message,
+        });
       } else {
         setPcapBanner({
           ok: false,
-          text: 'Could not reach local NetScope backend to re-check Npcap.',
+          text: 'Could not reach local NetScope backend to re-check capture status.',
         });
       }
     } finally {
       setRetryingPcap(false);
     }
   };
+
+  const handleElevate = async () => {
+    setElevating(true);
+    setPcapBanner(null);
+    try {
+      const res = await onElevateCapture();
+      if (res) {
+        setPcapBanner({ ok: res.elevated, text: res.message });
+      } else {
+        setPcapBanner({
+          ok: false,
+          text: 'Could not trigger OS elevation prompt.',
+        });
+      }
+    } finally {
+      setElevating(false);
+    }
+  };
+
+  const fullCaptureActive = Boolean(status?.native_capture_active || status?.scapy_active);
+  const captureEngineLabel = status?.native_capture_active
+    ? status.capture_engine === 'windows_etw'
+      ? 'Windows Kernel ETW (Zero Npcap)'
+      : 'Linux AF_PACKET (Zero libpcap)'
+    : status?.scapy_active
+      ? 'Optional Npcap / libpcap'
+      : 'Standard Safe Mode (Non-Admin)';
 
   const handleSave = async () => {
     const parsedLat = Number(lat);
@@ -477,24 +521,24 @@ export function HomeSettingsModal({
                   : 'Probing...'}
               </span>
 
-              <span className="text-slate-400">Packet Sniffer (Npcap/libpcap)</span>
-              <span className={status?.scapy_active ? 'text-emerald-300' : 'text-amber-300'}>
-                {status?.scapy_active ? 'Active (IPv4+IPv6 UDP + TLS SNI)' : 'Standard Mode (TCP + OS Cache)'}
+              <span className="text-slate-400">Live Capture Engine</span>
+              <span className={fullCaptureActive ? 'text-emerald-300' : 'text-amber-300'}>
+                {captureEngineLabel}
               </span>
 
-              <span className="text-slate-400">Windows UDP Game/QUIC Sockets</span>
+              <span className="text-slate-400">UDP Game &amp; QUIC Tracking</span>
               <span
                 className={
-                  status?.scapy_active
+                  fullCaptureActive
                     ? 'text-emerald-300 font-mono-tech'
                     : (status?.udp_sockets_hidden ?? 0) > 0
                       ? 'text-amber-300 font-mono-tech'
                       : 'text-slate-300 font-mono-tech'
                 }
               >
-                {status?.scapy_active
-                  ? 'Captured live via Npcap'
-                  : `${status?.udp_sockets_hidden ?? 0} active (hidden by Windows)`}
+                {fullCaptureActive
+                  ? 'Active (IPv4 + IPv6 + Exact Bytes)'
+                  : `${status?.udp_sockets_hidden ?? 0} active (restricted in non-Admin mode)`}
               </span>
 
               <span className="text-slate-400">Offline GeoIP City + ASN</span>
@@ -522,38 +566,97 @@ export function HomeSettingsModal({
               <span className="text-slate-300 font-mono-tech">{status?.lan_skipped_count || 0} local</span>
             </div>
 
-            {!status?.scapy_active && (
-              <div className="mt-2 pt-2.5 border-t border-slate-800 space-y-2 text-[11px] text-amber-200/90 leading-relaxed">
+            {!fullCaptureActive && (
+              <div className="mt-2 pt-2.5 border-t border-slate-800 space-y-2.5 text-[11px] text-amber-200/90 leading-relaxed">
                 <div>
-                  <strong className="text-amber-300">Why UDP games &amp; YouTube QUIC need Npcap on Windows:</strong>{' '}
-                  Windows&apos;s socket table intentionally hides remote IPs for unconnected UDP sockets
-                  ({status?.udp_sockets_hidden ?? 0} open right now). Installing free{' '}
-                  <a
-                    href="https://npcap.com/#download"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-0.5 text-sky-300 hover:text-sky-200 underline font-semibold"
-                  >
-                    Npcap
-                    <ExternalLink className="w-3 h-3" />
-                  </a>{' '}
-                  unlocks live IPv4 &amp; IPv6 UDP game servers (League of Legends, VALORANT, CS2,
-                  Rise of Kingdoms), YouTube QUIC (UDP/443), and live TLS SNI domains.
+                  <strong className="text-sky-300">
+                    Optional Live UDP Mode (Zero Npcap / Zero Drivers):
+                  </strong>{' '}
+                  NetScope starts safely as a normal non-Admin app. To also see live UDP game
+                  servers (League of Legends, Rise of Kingdoms, VALORANT, CS2) and YouTube QUIC
+                  (UDP/443), enable your OS&apos;s built-in{' '}
+                  <strong>
+                    {status?.platform === 'linux'
+                      ? 'Linux Kernel AF_PACKET'
+                      : 'Windows Kernel-Network ETW'}
+                  </strong>{' '}
+                  monitor — zero third-party drivers installed, stops automatically when NetScope
+                  closes, and only reads metadata headers (PID, IP, port, bytes).
                 </div>
-                <div className="text-[10px] text-slate-300/90 bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5">
-                  During Npcap setup: check <strong>WinPcap API-compatible Mode</strong> (ON) and
-                  leave <strong>Restrict driver to Administrators only</strong> (OFF).
-                </div>
-                <div className="flex items-center gap-2">
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {status?.can_elevate && (
+                    <button
+                      onClick={handleElevate}
+                      disabled={elevating || retryingPcap}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {elevating ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Zap className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {elevating
+                          ? 'Waiting for OS approval...'
+                          : status.platform === 'linux'
+                            ? 'Unlock Live UDP (Authenticate via pkexec)'
+                            : 'Unlock Live UDP (Restart as Admin — No Npcap Needed)'}
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     onClick={handleRetryPcap}
-                    disabled={retryingPcap}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                    disabled={retryingPcap || elevating}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw className={`w-3 h-3 ${retryingPcap ? 'animate-spin' : ''}`} />
-                    <span>{retryingPcap ? 'Checking Npcap...' : 'Re-check Npcap Now'}</span>
+                    <span>{retryingPcap ? 'Checking...' : 'Re-check Capture'}</span>
                   </button>
                 </div>
+
+                {status?.platform === 'linux' && status.linux_setcap_cmd && (
+                  <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-2 space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="inline-flex items-center gap-1 font-medium text-slate-300">
+                        <Terminal className="w-3 h-3 text-emerald-400" />
+                        Or grant permanent non-root CAP_NET_RAW (Linux best practice):
+                      </span>
+                      <button
+                        onClick={() => {
+                          navigator.clipboard?.writeText(status.linux_setcap_cmd || '');
+                          setCopiedCmd(true);
+                          window.setTimeout(() => setCopiedCmd(false), 1800);
+                        }}
+                        className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 cursor-pointer"
+                      >
+                        {copiedCmd ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <code className="block font-mono-tech text-[10px] text-emerald-300 break-all">
+                      {status.linux_setcap_cmd}
+                    </code>
+                  </div>
+                )}
+
+                {status?.platform === 'windows' && (
+                  <div className="text-[10px] text-slate-400 leading-snug">
+                    Prefer never clicking Admin? Installing optional{' '}
+                    <a
+                      href="https://npcap.com/#download"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-0.5 text-sky-300/90 hover:text-sky-200 underline"
+                    >
+                      Npcap
+                      <ExternalLink className="w-2.5 h-2.5" />
+                    </a>{' '}
+                    (with <em>Admin-only OFF</em> &amp; <em>WinPcap-compatible ON</em>) also works automatically.
+                  </div>
+                )}
+
                 {pcapBanner && (
                   <div
                     className={`rounded-lg px-2.5 py-1.5 text-[10px] border ${

@@ -206,10 +206,14 @@ class SessionRecord(BaseModel):
 
 class EngineStatus(BaseModel):
     platform: str
-    capture_mode: str            # "full_pcap" | "standard" | "demo"
+    capture_mode: str            # "full_kernel" | "full_pcap" | "standard" | "demo"
+    capture_engine: str = "standard"  # "windows_etw" | "linux_af_packet" | "scapy_pcap" | "standard" | "demo"
     pcap_driver_present: bool
     scapy_active: bool
+    native_capture_active: bool = False
     is_admin: bool
+    can_elevate: bool = False
+    linux_setcap_cmd: str = ""
     geoip_city_loaded: bool
     geoip_asn_loaded: bool
     trackers_loaded: bool

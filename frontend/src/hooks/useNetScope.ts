@@ -522,7 +522,9 @@ export function useNetScope() {
 
   const retryFullCapture = useCallback(async (): Promise<{
     scapy_active: boolean;
+    native_capture_active?: boolean;
     capture_mode: string;
+    capture_engine?: string;
     udp_sockets_hidden: number;
     message: string;
   } | null> => {
@@ -535,7 +537,9 @@ export function useNetScope() {
             ? {
                 ...prev,
                 scapy_active: Boolean(data.scapy_active),
+                native_capture_active: Boolean(data.native_capture_active),
                 capture_mode: data.capture_mode || prev.capture_mode,
+                capture_engine: data.capture_engine || prev.capture_engine,
                 udp_sockets_hidden:
                   typeof data.udp_sockets_hidden === 'number'
                     ? data.udp_sockets_hidden
@@ -543,6 +547,24 @@ export function useNetScope() {
               }
             : prev,
         );
+        return data;
+      }
+    } catch {
+      // ignore offline transient
+    }
+    return null;
+  }, []);
+
+  const elevateCapture = useCallback(async (): Promise<{
+    elevated: boolean;
+    restarting: boolean;
+    message: string;
+  } | null> => {
+    try {
+      const res = await fetch('/api/capture/elevate', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.status) setStatus(data.status);
         return data;
       }
     } catch {
@@ -585,6 +607,7 @@ export function useNetScope() {
     detectDeviceLocation,
     setHomeByCoordinates,
     retryFullCapture,
+    elevateCapture,
     refreshSessions: fetchSessions,
   };
 }
