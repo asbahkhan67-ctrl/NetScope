@@ -491,31 +491,31 @@ async def detect_home_location(
             except Exception:
                 pass
 
-            # Provider 2: ip-api.com (reliable IPv4 ISP/City geolocation fallback)
+            # Provider 2: ipapi.co (HTTPS-only ISP/City geolocation fallback — never cleartext HTTP)
             if detected is None:
                 try:
                     resp2 = await client.get(
-                        "http://ip-api.com/json/?fields=status,country,countryCode,city,lat,lon,isp,org,as,query",
+                        "https://ipapi.co/json/",
                         headers={"User-Agent": "NetScope/1.0"},
                     )
                     if resp2.status_code == 200:
                         d2 = resp2.json()
-                        if d2.get("status") == "success" and d2.get("lat") is not None:
-                            as_str = str(d2.get("as") or "")
+                        if not d2.get("error") and d2.get("latitude") is not None and d2.get("longitude") is not None:
+                            as_str = str(d2.get("asn") or "")
                             asn_num = 0
                             if as_str.upper().startswith("AS"):
                                 try:
-                                    asn_num = int(as_str.split()[0][2:])
+                                    asn_num = int(as_str[2:])
                                 except Exception:
                                     asn_num = 0
                             detected = {
                                 "city": str(d2.get("city") or ""),
-                                "country": str(d2.get("country") or ""),
-                                "country_code": str(d2.get("countryCode") or "").upper(),
-                                "lat": round(float(d2["lat"]), 4),
-                                "lng": round(float(d2["lon"]), 4),
-                                "public_ip": str(d2.get("query") or cf_trace.get("ip") or ""),
-                                "isp": str(d2.get("isp") or d2.get("org") or ""),
+                                "country": str(d2.get("country_name") or ""),
+                                "country_code": str(d2.get("country_code") or "").upper(),
+                                "lat": round(float(d2["latitude"]), 4),
+                                "lng": round(float(d2["longitude"]), 4),
+                                "public_ip": str(d2.get("ip") or cf_trace.get("ip") or ""),
+                                "isp": str(d2.get("org") or ""),
                                 "asn": asn_num,
                             }
                 except Exception:

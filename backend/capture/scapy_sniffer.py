@@ -140,8 +140,10 @@ class ScapySniffer:
 
         # ip -> DomainRecord
         self._ip_domains: dict[str, DomainRecord] = {}
-        # (remote_ip, remote_port, proto) -> FlowByteStats
+        # (remote_ip, remote_port, proto) -> FlowByteStats (aggregate)
         self._byte_stats: dict[tuple[str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
+        # (local_port, remote_ip, remote_port, proto) -> FlowByteStats (per-socket attribution)
+        self._byte_stats_by_lport: dict[tuple[int, str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
         # (local_port, remote_ip, remote_port) -> last_seen timestamp (catches unconnected UDP game & QUIC flows!)
         self._udp_peers: dict[tuple[int, str, int], float] = {}
         self._host_ips: set[str] = _collect_host_ips()
@@ -291,6 +293,11 @@ class ScapySniffer:
                             st.bytes_sent += pkt_len
                             st.packets_sent += 1
                             st.last_seen = now
+                            if sport > 0:
+                                st_lp = self._byte_stats_by_lport[(sport, dst_norm, dport, l4_proto)]
+                                st_lp.bytes_sent += pkt_len
+                                st_lp.packets_sent += 1
+                                st_lp.last_seen = now
                             if l4_proto == "UDP" and dport not in (53, 123, 137, 138, 1900, 5353, 5355):
                                 self._udp_peers[(sport, dst_norm, dport)] = now
                         elif dst_is_me and not src_is_me:
@@ -298,6 +305,11 @@ class ScapySniffer:
                             st.bytes_recv += pkt_len
                             st.packets_recv += 1
                             st.last_seen = now
+                            if dport > 0:
+                                st_lp = self._byte_stats_by_lport[(dport, src_norm, sport, l4_proto)]
+                                st_lp.bytes_recv += pkt_len
+                                st_lp.packets_recv += 1
+                                st_lp.last_seen = now
                             if l4_proto == "UDP" and sport not in (53, 123, 137, 138, 1900, 5353, 5355):
                                 self._udp_peers[(dport, src_norm, sport)] = now
 
@@ -346,10 +358,33 @@ class ScapySniffer:
                 self._udp_peers.pop(key, None)
         return active
 
-    def get_byte_stats(self, remote_ip: str, remote_port: int, protocol: str) -> Optional[FlowByteStats]:
-        key = (_normalize_ip(remote_ip), remote_port, protocol)
+    def get_byte_stats(
+        self,
+        remote_ip: str,
+        remote_port: int,
+        protocol: str,
+        local_ports: Optional[tuple[int, ...]] = None,
+    ) -> Optional[FlowByteStats]:
+        norm_ip = _normalize_ip(remote_ip)
         with self._lock:
-            st = self._byte_stats.get(key)
+            valid_lports = tuple(p for p in (local_ports or ()) if p > 0)
+            if valid_lports and self._byte_stats_by_lport:
+                matched = [
+                    self._byte_stats_by_lport.get((lp, norm_ip, remote_port, protocol))
+                    for lp in valid_lports
+                ]
+                present = [m for m in matched if m is not None]
+                if present:
+                    return FlowByteStats(
+                        bytes_sent=sum(m.bytes_sent for m in present),
+                        bytes_recv=sum(m.bytes_recv for m in present),
+                        packets_sent=sum(m.packets_sent for m in present),
+                        packets_recv=sum(m.packets_recv for m in present),
+                        last_seen=max(m.last_seen for m in present),
+                    )
+                if (norm_ip, remote_port, protocol) in self._byte_stats:
+                    return None
+            st = self._byte_stats.get((norm_ip, remote_port, protocol))
             if not st:
                 return None
             return FlowByteStats(
@@ -359,3 +394,24 @@ class ScapySniffer:
                 packets_recv=st.packets_recv,
                 last_seen=st.last_seen,
             )
+
+    def prune(self, now: float, ttl_sec: float = 1800.0, max_entries: int = 4096) -> None:
+        """Bound in-memory domain, byte-stat, and UDP peer caches for long-running sessions."""
+        cutoff = now - ttl_sec
+        with self._lock:
+            for k in [k for k, v in self._ip_domains.items() if v.updated_at < cutoff]:
+                self._ip_domains.pop(k, None)
+            if len(self._ip_domains) > max_entries:
+                ordered = sorted(self._ip_domains.items(), key=lambda kv: kv[1].updated_at)
+                for k, _ in ordered[: len(self._ip_domains) - max_entries]:
+                    self._ip_domains.pop(k, None)
+            for table in (self._byte_stats, self._byte_stats_by_lport):
+                for k in [k for k, v in table.items() if v.last_seen < cutoff]:
+                    table.pop(k, None)
+                if len(table) > max_entries:
+                    ordered = sorted(table.items(), key=lambda kv: kv[1].last_seen)
+                    for k, _ in ordered[: len(table) - max_entries]:
+                        table.pop(k, None)
+            udp_cutoff = now - 60.0
+            for k in [k for k, ts in self._udp_peers.items() if ts < udp_cutoff]:
+                self._udp_peers.pop(k, None)

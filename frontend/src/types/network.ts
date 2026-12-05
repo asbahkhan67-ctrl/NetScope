@@ -298,6 +298,8 @@ export interface SessionRecord {
   ended_at: number | null;
   duration_sec: number;
   home_city: string;
+  home_country?: string;
+  home_country_code?: string;
   home_lat: number;
   home_lng: number;
   total_flows: number;
@@ -338,6 +340,7 @@ export interface EngineStatus {
   recording_session_id: string | null;
   recording_started_at: number | null;
   demo_mode: boolean;
+  passive_mode?: boolean;
   lan_skipped_count: number;
   udp_sockets_hidden?: number;
 }

@@ -671,8 +671,12 @@ class NativeKernelCapture:
 
         # ip -> DomainRecord
         self._ip_domains: dict[str, DomainRecord] = {}
-        # (remote_ip, remote_port, proto) -> FlowByteStats
+        # Aggregate fallback (remote_ip, remote_port, proto) -> FlowByteStats
         self._byte_stats: dict[tuple[str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
+        # Per-PID attribution (Windows ETW): (pid, remote_ip, remote_port, proto) -> FlowByteStats
+        self._byte_stats_by_pid: dict[tuple[int, str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
+        # Per-local-port attribution (Linux AF_PACKET / Windows): (lport, remote_ip, remote_port, proto) -> FlowByteStats
+        self._byte_stats_by_lport: dict[tuple[int, str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
         # (local_port, remote_ip, remote_port) -> (last_seen_ts, pid)
         self._udp_peers: dict[tuple[int, str, int], tuple[float, int]] = {}
 
@@ -708,14 +712,20 @@ class NativeKernelCapture:
                     source="tls_sni",
                     updated_at=now,
                 )
-            st = self._byte_stats[(ev.remote_ip, ev.remote_port, ev.protocol)]
-            if ev.direction == "out":
-                st.bytes_sent += ev.size
-                st.packets_sent += 1
-            else:
-                st.bytes_recv += ev.size
-                st.packets_recv += 1
-            st.last_seen = now
+            def _bump(st: FlowByteStats) -> None:
+                if ev.direction == "out":
+                    st.bytes_sent += ev.size
+                    st.packets_sent += 1
+                else:
+                    st.bytes_recv += ev.size
+                    st.packets_recv += 1
+                st.last_seen = now
+
+            _bump(self._byte_stats[(ev.remote_ip, ev.remote_port, ev.protocol)])
+            if ev.pid > 0:
+                _bump(self._byte_stats_by_pid[(ev.pid, ev.remote_ip, ev.remote_port, ev.protocol)])
+            if ev.local_port > 0:
+                _bump(self._byte_stats_by_lport[(ev.local_port, ev.remote_ip, ev.remote_port, ev.protocol)])
 
             if ev.protocol == "UDP" and ev.remote_port not in _NOISE_UDP_PORTS:
                 key = (ev.local_port, ev.remote_ip, ev.remote_port)
@@ -1004,10 +1014,58 @@ class NativeKernelCapture:
                 self._udp_peers.pop(key, None)
         return active
 
-    def get_byte_stats(self, remote_ip: str, remote_port: int, protocol: str) -> Optional[FlowByteStats]:
-        key = (_normalize_ip(remote_ip), remote_port, protocol)
+    def get_byte_stats(
+        self,
+        remote_ip: str,
+        remote_port: int,
+        protocol: str,
+        pids: Optional[tuple[int, ...]] = None,
+        local_ports: Optional[tuple[int, ...]] = None,
+    ) -> Optional[FlowByteStats]:
+        norm_ip = _normalize_ip(remote_ip)
         with self._lock:
-            st = self._byte_stats.get(key)
+            valid_pids = tuple(p for p in (pids or ()) if p > 0)
+            valid_lports = tuple(p for p in (local_ports or ()) if p > 0)
+
+            # 1. Per-PID attribution (Windows ETW) prevents double-counting when multiple apps share an endpoint
+            if valid_pids and self._byte_stats_by_pid:
+                matched = [
+                    self._byte_stats_by_pid.get((pid, norm_ip, remote_port, protocol))
+                    for pid in valid_pids
+                ]
+                present = [m for m in matched if m is not None]
+                if present:
+                    return FlowByteStats(
+                        bytes_sent=sum(m.bytes_sent for m in present),
+                        bytes_recv=sum(m.bytes_recv for m in present),
+                        packets_sent=sum(m.packets_sent for m in present),
+                        packets_recv=sum(m.packets_recv for m in present),
+                        last_seen=max(m.last_seen for m in present),
+                    )
+                # If another PID owns stats for this endpoint, do not bleed its bytes into this PID
+                if (norm_ip, remote_port, protocol) in self._byte_stats:
+                    return None
+
+            # 2. Per-local-port attribution (Linux AF_PACKET / fallback)
+            if valid_lports and self._byte_stats_by_lport:
+                matched = [
+                    self._byte_stats_by_lport.get((lp, norm_ip, remote_port, protocol))
+                    for lp in valid_lports
+                ]
+                present = [m for m in matched if m is not None]
+                if present:
+                    return FlowByteStats(
+                        bytes_sent=sum(m.bytes_sent for m in present),
+                        bytes_recv=sum(m.bytes_recv for m in present),
+                        packets_sent=sum(m.packets_sent for m in present),
+                        packets_recv=sum(m.packets_recv for m in present),
+                        last_seen=max(m.last_seen for m in present),
+                    )
+                if (norm_ip, remote_port, protocol) in self._byte_stats:
+                    return None
+
+            # 3. Direct endpoint lookup (when caller did not specify pids/local_ports)
+            st = self._byte_stats.get((norm_ip, remote_port, protocol))
             if not st:
                 return None
             return FlowByteStats(
@@ -1017,6 +1075,29 @@ class NativeKernelCapture:
                 packets_recv=st.packets_recv,
                 last_seen=st.last_seen,
             )
+
+    def prune(self, now: float, ttl_sec: float = 1800.0, max_entries: int = 4096) -> None:
+        """Bound in-memory domain, byte-stat, and UDP peer caches for long-running sessions."""
+        cutoff = now - ttl_sec
+        with self._lock:
+            for k in [k for k, v in self._ip_domains.items() if v.updated_at < cutoff]:
+                self._ip_domains.pop(k, None)
+            if len(self._ip_domains) > max_entries:
+                ordered = sorted(self._ip_domains.items(), key=lambda kv: kv[1].updated_at)
+                for k, _ in ordered[: len(self._ip_domains) - max_entries]:
+                    self._ip_domains.pop(k, None)
+
+            for table in (self._byte_stats, self._byte_stats_by_pid, self._byte_stats_by_lport):
+                for k in [k for k, v in table.items() if v.last_seen < cutoff]:
+                    table.pop(k, None)
+                if len(table) > max_entries:
+                    ordered = sorted(table.items(), key=lambda kv: kv[1].last_seen)
+                    for k, _ in ordered[: len(table) - max_entries]:
+                        table.pop(k, None)
+
+            udp_cutoff = now - 60.0
+            for k in [k for k, (ts, _pid) in self._udp_peers.items() if ts < udp_cutoff]:
+                self._udp_peers.pop(k, None)
 
 
 # =============================================================================
@@ -1042,10 +1123,17 @@ def get_linux_setcap_command() -> str:
     return f"sudo setcap cap_net_raw,cap_net_admin=eip $(readlink -f '{sys.executable}')"
 
 
-def request_elevated_relaunch(argv: Optional[list[str]] = None) -> tuple[bool, str]:
+def request_elevated_relaunch(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    browser: bool = False,
+    server_only: bool = False,
+) -> tuple[bool, str]:
     """
     Trigger a user-consented OS elevation prompt (Windows UAC 'runas' or Linux 'pkexec')
     to relaunch NetScope with built-in kernel UDP capture. Never forces elevation at startup.
+    Uses explicit safe CLI flags (`--host`, `--port`, `--wait-port`) so uvicorn flags are never forwarded
+    and the elevated process cleanly reclaims the exact same port.
     Returns (launched, message).
     """
     if is_admin_user():
@@ -1053,7 +1141,11 @@ def request_elevated_relaunch(argv: Optional[list[str]] = None) -> tuple[bool, s
 
     plat = get_platform_name()
     is_frozen = getattr(sys, "frozen", False)
-    raw_args = list(sys.argv[1:] if argv is None else argv)
+    safe_args = ["--host", str(host), "--port", str(int(port)), "--wait-port"]
+    if browser:
+        safe_args.append("--browser")
+    if server_only:
+        safe_args.append("--server-only")
 
     if plat == "windows":
         import ctypes
@@ -1061,10 +1153,10 @@ def request_elevated_relaunch(argv: Optional[list[str]] = None) -> tuple[bool, s
 
         exe = sys.executable
         if is_frozen:
-            params = subprocess.list2cmdline(raw_args)
+            params = subprocess.list2cmdline(safe_args)
         else:
-            # Relaunch `python -m backend.main ...` with exact flags
-            mod_args = ["-m", "backend.main", *raw_args]
+            # Relaunch `python -m backend.main ...` with explicit safe flags
+            mod_args = ["-m", "backend.main", *safe_args]
             params = subprocess.list2cmdline(mod_args)
 
         cwd = os.getcwd()
@@ -1096,7 +1188,7 @@ def request_elevated_relaunch(argv: Optional[list[str]] = None) -> tuple[bool, s
             if v:
                 env_vars.append(f"{k}={v}")
 
-        target_cmd = [sys.executable, *raw_args] if is_frozen else [sys.executable, "-m", "backend.main", *raw_args]
+        target_cmd = [sys.executable, *safe_args] if is_frozen else [sys.executable, "-m", "backend.main", *safe_args]
         full_cmd = [pkexec, "env", *env_vars, *target_cmd]
         try:
             subprocess.Popen(full_cmd, cwd=os.getcwd(), start_new_session=True)

@@ -150,6 +150,8 @@ class RawSocketSample:
     remote_ip: str
     remote_port: int
     status: str
+    pids: tuple[int, ...] = ()
+    local_ports: tuple[int, ...] = ()
 
 
 BROWSER_APPS = {
@@ -540,7 +542,9 @@ class PsutilPoller:
     def poll(self) -> list[RawSocketSample]:
         """Collect all active TCP/UDP sockets that have a remote endpoint."""
         samples: list[RawSocketSample] = []
-        seen_keys: set[str] = set()
+        by_flow_id: dict[str, RawSocketSample] = {}
+        pids_by_flow: dict[str, set[int]] = {}
+        lports_by_flow: dict[str, set[int]] = {}
 
         try:
             conns = psutil.net_connections(kind="inet")
@@ -592,29 +596,39 @@ class PsutilPoller:
             app_cat = classify_app_category(app_name, pname, exe_path)
             app_proto, is_enc = infer_app_protocol(remote_port, l4_proto)
 
-            # Group multiple ephemeral local sockets from the same app to the same (remote_ip, remote_port, proto)
+            # Group multiple ephemeral local sockets from the same app to the same (remote_ip, remote_port, proto),
+            # accumulating all PIDs and local ports for accurate per-process byte attribution!
             flow_id = f"{app_name}|{l4_proto}|{remote_ip}:{remote_port}"
-            if flow_id in seen_keys:
+            if flow_id in by_flow_id:
+                if pid > 0:
+                    pids_by_flow[flow_id].add(pid)
+                if local_port > 0:
+                    lports_by_flow[flow_id].add(local_port)
                 continue
-            seen_keys.add(flow_id)
 
-            samples.append(
-                RawSocketSample(
-                    flow_id=flow_id,
-                    pid=pid,
-                    process_name=pname,
-                    app_name=app_name,
-                    app_category=app_cat,
-                    exe_path=exe_path,
-                    protocol=l4_proto,
-                    app_protocol=app_proto,
-                    is_encrypted=is_enc,
-                    local_ip=local_ip,
-                    local_port=local_port,
-                    remote_ip=remote_ip,
-                    remote_port=remote_port,
-                    status=status,
-                )
+            pids_by_flow[flow_id] = {pid} if pid > 0 else set()
+            lports_by_flow[flow_id] = {local_port} if local_port > 0 else set()
+            sample = RawSocketSample(
+                flow_id=flow_id,
+                pid=pid,
+                process_name=pname,
+                app_name=app_name,
+                app_category=app_cat,
+                exe_path=exe_path,
+                protocol=l4_proto,
+                app_protocol=app_proto,
+                is_encrypted=is_enc,
+                local_ip=local_ip,
+                local_port=local_port,
+                remote_ip=remote_ip,
+                remote_port=remote_port,
+                status=status,
             )
+            by_flow_id[flow_id] = sample
+            samples.append(sample)
+
+        for sample in samples:
+            sample.pids = tuple(sorted(pids_by_flow.get(sample.flow_id, ())))
+            sample.local_ports = tuple(sorted(lports_by_flow.get(sample.flow_id, ())))
 
         return samples

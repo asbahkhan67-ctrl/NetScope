@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import mimetypes
 import os
+import re
+import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
@@ -14,17 +18,23 @@ mimetypes.add_type("application/javascript", ".mjs")
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from backend.capture.manager import CaptureManager
 from backend.capture.native_capture import request_elevated_relaunch
-from backend.config import FRONTEND_DIST_DIR
+from backend.config import DEFAULT_HOST, DEFAULT_PORT, FRONTEND_DIST_DIR
 from backend.enrichment.geoip import geocode_search, reverse_geocode
 from backend.models import HomeLocation
 from backend.storage.database import NetScopeDatabase
 from backend.storage.demo_data import seed_demo_replay_session
+
+_LOCAL_ORIGIN_RE = re.compile(
+    r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    re.IGNORECASE,
+)
 
 
 class TracerouteRequest(BaseModel):
@@ -32,6 +42,24 @@ class TracerouteRequest(BaseModel):
     target_domain: str = ""
     app_name: str = ""
     flow_id: str = ""
+
+    @field_validator("target_ip")
+    @classmethod
+    def _validate_target_ip(cls, v: str) -> str:
+        clean = (v or "").split("%")[0].strip()
+        if not clean:
+            raise ValueError("target_ip is required")
+        try:
+            ip = ipaddress.ip_address(clean)
+        except ValueError as exc:
+            raise ValueError("target_ip must be a single literal IPv4 or IPv6 address") from exc
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback:
+            raise ValueError("target_ip cannot be loopback, multicast, or unspecified")
+        return ip.compressed
+
+
+class PassiveModeRequest(BaseModel):
+    enabled: bool
 
 
 class StartSessionRequest(BaseModel):
@@ -70,12 +98,13 @@ class CableRoutesRequest(BaseModel):
     targets: list[CableRouteTarget]
 
 
-manager = CaptureManager()
+manager = CaptureManager(lazy=True)
 database = NetScopeDatabase()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(manager.ensure_initialized)
     await database.initialize()
     await seed_demo_replay_session(database, manager.home)
 
@@ -105,10 +134,14 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"],
 )
 
 
@@ -145,29 +178,33 @@ async def get_ground_stations():
 @app.post("/api/cable-routes")
 async def compute_cable_routes(req: CableRoutesRequest):
     """Compute carrier-ASN-matched, hop-anchored Dijkstra routes over real TeleGeography submarine cables."""
-    h_lat = round(req.home_lat, 2)
-    h_lng = round(req.home_lng, 2)
-    h_country = req.home_country or ""
-    routes: dict[str, Any] = {}
-    for t in req.targets[:120]:
-        wps: list[tuple[float, float, str]] = []
-        for wp in (t.waypoints or [])[:6]:
-            if isinstance(wp, list) and len(wp) >= 2:
-                try:
-                    wps.append((float(wp[0]), float(wp[1]), str(wp[2]) if len(wp) >= 3 else ""))
-                except Exception:
-                    continue
-        asn_tup = tuple(sorted(set(int(a) for a in (t.transit_asns or []) if a)))
-        routes[t.key] = manager.cable_router.compute_hop_anchored_route(
-            h_lat,
-            h_lng,
-            h_country,
-            round(t.lat, 2),
-            round(t.lng, 2),
-            t.country or "",
-            waypoints=wps,
-            transit_asns=asn_tup,
-        )
+    def _compute() -> dict[str, Any]:
+        h_lat = round(req.home_lat, 2)
+        h_lng = round(req.home_lng, 2)
+        h_country = req.home_country or ""
+        routes: dict[str, Any] = {}
+        for t in req.targets[:120]:
+            wps: list[tuple[float, float, str]] = []
+            for wp in (t.waypoints or [])[:6]:
+                if isinstance(wp, list) and len(wp) >= 2:
+                    try:
+                        wps.append((float(wp[0]), float(wp[1]), str(wp[2]) if len(wp) >= 3 else ""))
+                    except Exception:
+                        continue
+            asn_tup = tuple(sorted(set(int(a) for a in (t.transit_asns or []) if a)))
+            routes[t.key] = manager.cable_router.compute_hop_anchored_route(
+                h_lat,
+                h_lng,
+                h_country,
+                round(t.lat, 2),
+                round(t.lng, 2),
+                t.country or "",
+                waypoints=wps,
+                transit_asns=asn_tup,
+            )
+        return routes
+
+    routes = await asyncio.to_thread(_compute)
     return JSONResponse(content={"routes": routes})
 
 
@@ -180,24 +217,26 @@ async def get_satellites(
     """Return real-time propagated orbital positions of Starlink, OneWeb, ISS, GEO comms & GPS satellites."""
     lat = home_lat if home_lat is not None else manager.home.lat
     lng = home_lng if home_lng is not None else manager.home.lng
-    return JSONResponse(
-        content=manager.satellite_tracker.snapshot(
-            home_lat=lat, home_lng=lng, include_tracks=tracks
-        )
+    snap = await asyncio.to_thread(
+        manager.satellite_tracker.snapshot,
+        lat,
+        lng,
+        None,
+        tracks,
     )
+    return JSONResponse(content=snap)
 
 
 @app.post("/api/satellite-routes")
 async def compute_satellite_routes(req: CableRoutesRequest):
-    """Compute live LEO satellite optical-ISL relay routes for active destinations."""
-    routes: dict[str, Any] = {}
-    for t in req.targets[:120]:
-        routes[t.key] = manager.satellite_tracker.compute_satellite_route(
-            req.home_lat,
-            req.home_lng,
-            t.lat,
-            t.lng,
-        )
+    """Compute live single-constellation LEO satellite optical-ISL relay routes off the event loop."""
+    targets = [(t.key, t.lat, t.lng) for t in req.targets[:120]]
+    routes = await asyncio.to_thread(
+        manager.satellite_tracker.compute_satellite_routes_batch,
+        req.home_lat,
+        req.home_lng,
+        targets,
+    )
     return JSONResponse(content={"routes": routes})
 
 
@@ -227,6 +266,14 @@ async def detect_home():
     """Auto-detect user's real-time origin location, ISP/ASN & Cloudflare edge PoP from their internet connection."""
     updated = await manager.auto_detect_home()
     return updated.model_dump()
+
+
+@app.post("/api/settings/passive")
+async def toggle_passive_mode(req: PassiveModeRequest):
+    """Toggle Strict Passive Mode (disables all outbound RTT/rDNS/TLS-cert/auto-trace/edge-PoP probes)."""
+    enabled = manager.set_passive_mode(req.enabled)
+    await manager.broadcast(manager.get_initial_snapshot())
+    return {"passive_mode": enabled, "status": manager.get_status().model_dump()}
 
 
 @app.post("/api/settings/home/device-location")
@@ -284,15 +331,46 @@ async def elevate_capture():
             "status": manager.get_status().model_dump(),
         }
 
-    launched, msg = await asyncio.get_running_loop().run_in_executor(None, request_elevated_relaunch)
+    active_host = str(getattr(app.state, "active_host", DEFAULT_HOST))
+    active_port = int(getattr(app.state, "active_port", DEFAULT_PORT))
+    launch_browser = bool(getattr(app.state, "launch_browser", "--browser" in sys.argv))
+    launch_server_only = bool(getattr(app.state, "launch_server_only", "--server-only" in sys.argv))
+
+    launched, msg = await asyncio.get_running_loop().run_in_executor(
+        None,
+        lambda: request_elevated_relaunch(
+            host=active_host,
+            port=active_port,
+            browser=launch_browser,
+            server_only=launch_server_only,
+        ),
+    )
     if launched:
         async def _graceful_handoff() -> None:
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(0.35)
+            try:
+                if manager.recording_session_id:
+                    sid = manager.recording_session_id
+                    manager.recording_session_id = None
+                    manager.recording_started_at = None
+                    await database.finish_session(sid)
+            except Exception:
+                pass
             try:
                 await manager.stop()
             except Exception:
                 pass
-            os._exit(0)
+            try:
+                await database.close()
+            except Exception:
+                pass
+            srv = getattr(app.state, "uvicorn_server", None)
+            if srv is not None:
+                srv.should_exit = True
+                # Fallback guard if pywebview mainloop does not exit cleanly on its own
+                threading.Timer(1.5, lambda: os._exit(0)).start()
+            else:
+                os._exit(0)
 
         asyncio.create_task(_graceful_handoff())
 
@@ -413,6 +491,10 @@ async def delete_session(session_id: str):
 
 @app.websocket("/ws/live")
 async def websocket_live(ws: WebSocket):
+    origin = ws.headers.get("origin")
+    if origin and not _LOCAL_ORIGIN_RE.match(origin):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
 
@@ -453,13 +535,20 @@ async def websocket_live(ws: WebSocket):
 
 # Mount built React production frontend when present
 if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
-    assets_dir = FRONTEND_DIST_DIR / "assets"
+    dist_root = FRONTEND_DIST_DIR.resolve()
+    assets_dir = dist_root / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        candidate = FRONTEND_DIST_DIR / full_path
-        if full_path and candidate.exists() and candidate.is_file():
-            return FileResponse(str(candidate))
-        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))
+        if "\x00" in full_path or full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        if full_path:
+            try:
+                candidate = (dist_root / full_path).resolve()
+            except (OSError, ValueError):
+                return FileResponse(str(dist_root / "index.html"))
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(str(candidate))
+        return FileResponse(str(dist_root / "index.html"))

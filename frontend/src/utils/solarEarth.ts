@@ -182,7 +182,7 @@ export function registerLiveSolarProtocol(maplibre: typeof maplibregl): void {
       return { data: await nightBlob.arrayBuffer() };
     }
     if (!dayBlob) {
-      return { data: new ArrayBuffer(0) };
+      throw new Error('Tile fetch unavailable');
     }
 
     const size = 256;

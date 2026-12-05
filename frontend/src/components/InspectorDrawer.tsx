@@ -395,12 +395,16 @@ export function InspectorDrawer({
                         </div>
                       )}
 
-                      {selectedFlow.app_category === 'Games' && !status?.scapy_active && !status?.demo_mode && (
+                      {selectedFlow.app_category === 'Games' &&
+                        !status?.native_capture_active &&
+                        !status?.scapy_active &&
+                        !status?.demo_mode && (
                         <div className="rounded-lg bg-violet-950/40 border border-violet-500/30 px-2.5 py-1.5 text-[10px] text-violet-200/90 leading-relaxed">
-                          <strong>Game Capture Tip:</strong> Currently tracking TCP lobby/auth &
-                          connected game sockets in Standard Mode. Installing free{' '}
-                          <strong>Npcap</strong> (WinPcap-compatible mode) unlocks real-time
-                          unconnected UDP match-server packet capture for every game.
+                          <strong>Game Capture Tip:</strong> Currently tracking TCP lobby/auth &amp;
+                          connected game sockets in non-Admin Standard Mode. Open{' '}
+                          <strong>Settings → Unlock Live UDP</strong> to enable built-in OS kernel
+                          capture (Windows ETW / Linux AF_PACKET — zero drivers needed), or use
+                          optional Npcap.
                         </div>
                       )}
 

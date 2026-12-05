@@ -48,8 +48,15 @@ from backend.enrichment.geoip import (
     is_local_or_private,
     reverse_geocode,
 )
-from backend.enrichment.satellites import FALLBACK_ELEMENTS, SatelliteTracker, propagate_gp_element, _parse_epoch_unix
-from backend.models import HomeLocation
+from backend.enrichment.satellites import (
+    FALLBACK_ELEMENTS,
+    SatelliteTracker,
+    _llh_to_ecef,
+    _parse_epoch_unix,
+    propagate_gp_element,
+)
+from backend.models import ConnectionFlow, HomeLocation, TracerouteResult
+from backend.storage.database import NetScopeDatabase
 
 
 def test_submarine_cable_router() -> None:
@@ -399,13 +406,30 @@ def test_satellites() -> None:
         f"Fallback PAKSAT-MM1 GEO longitude miscalibrated: {paksat_pos}"
     )
 
-    # Verify LEO Satellite relay route
+    # Verify LEO Satellite relay route (regional + trans-Pacific + antipodal single-constellation & clearance >= 50 km!)
     r = st.compute_satellite_route(32.5839, 71.5370, 50.1109, 8.6821, ts=t0)
     assert r["route_type"] == "satellite"
     assert len(r["satellites"]) >= 1
     assert r["slant_km"] >= r["direct_km"]
     assert 20.0 <= r["min_sat_rtt_ms"] <= 180.0
-    print(f"  PASS: {snap1['count']} live satellites, ISS moved {moved:.1f}km/min, LEO relay {r['slant_km']}km ({r['min_sat_rtt_ms']}ms)!")
+
+    # Regression [P1-1]: Pakistan -> San Francisco AND Pakistan -> Santiago must stay in ONE constellation
+    # and every 3D ISL chord must clear Earth's atmosphere by >= 50 km (never cutting underground!)
+    for label, dlat, dlng in [
+        ("Pakistan -> San Francisco", 37.7749, -122.4194),
+        ("Pakistan -> Santiago", -33.4489, -70.6693),
+    ]:
+        rr = st.compute_satellite_route(32.5839, 71.5370, dlat, dlng, ts=t0)
+        sats_used = rr["satellites"]
+        assert len(sats_used) >= 2, f"{label}: expected multi-hop ISL chain, got {sats_used}"
+        consts = {s["constellation"] for s in sats_used}
+        assert len(consts) == 1, f"{label}: mixed constellations in same ISL chain! {consts}"
+        ecefs = [_llh_to_ecef(s["lat"], s["lng"], s["alt_km"]) for s in sats_used]
+        for a_e, b_e in zip(ecefs, ecefs[1:]):
+            min_alt = SatelliteTracker._segment_min_alt_km(a_e, b_e)
+            assert min_alt >= 50.0, f"{label}: ISL chord cut below 50 km altitude ({min_alt:.1f} km)!"
+
+    print(f"  PASS: {snap1['count']} live satellites, ISS moved {moved:.1f}km/min, single-constellation ISL >= 50km clearance verified!")
 
 
 def test_focus_services_udp_and_ipv6_sniffer() -> None:
@@ -530,15 +554,120 @@ def test_cross_platform_native_kernel_capture() -> None:
     wire_res = parse_dns_wire_response(dns_wire)
     assert wire_res is not None and wire_res[0] == "youtube.com" and "142.250.185.142" in wire_res[1]
 
-    # 9. NativeKernelCapture state tracking + setcap helper
+    # 9. NativeKernelCapture state tracking + per-PID byte isolation [P2-2] + prune [P2-1] + setcap helper
     cap = NativeKernelCapture()
-    cap._record_event(ev, time.time())
+    now_ts = time.time()
+    cap._record_event(ev, now_ts)
+    # Second distinct PID talking to the EXACT SAME (remote_ip, remote_port, protocol)
+    ev_other_pid = parse_windows_etw_network_event(
+        42, struct.pack("<II", 7777, 950) + daddr_v4 + saddr_v4 + struct.pack("!HH", 5119, 54999)
+    )
+    assert ev_other_pid is not None
+    cap._record_event(ev_other_pid, now_ts)
+
     peers = cap.get_active_udp_peers()
-    assert len(peers) == 1 and peers[0] == (54321, "104.160.131.3", 5119, 4321)
-    st = cap.get_byte_stats("104.160.131.3", 5119, "UDP")
-    assert st is not None and st.bytes_sent == 188
+    assert any(p == (54321, "104.160.131.3", 5119, 4321) for p in peers)
+    st_p1 = cap.get_byte_stats("104.160.131.3", 5119, "UDP", pids=(4321,))
+    st_p2 = cap.get_byte_stats("104.160.131.3", 5119, "UDP", pids=(7777,))
+    st_p3 = cap.get_byte_stats("104.160.131.3", 5119, "UDP", pids=(9999,))
+    assert st_p1 is not None and st_p1.bytes_sent == 188, f"PID 4321 contaminated: {st_p1}"
+    assert st_p2 is not None and st_p2.bytes_sent == 950, f"PID 7777 contaminated: {st_p2}"
+    assert st_p3 is None, f"Unrelated PID 9999 leaked bytes: {st_p3}"
+    cap.prune(now_ts + 4000.0, ttl_sec=1800.0)
+    assert cap.get_byte_stats("104.160.131.3", 5119, "UDP") is None, "Prune failed to evict expired byte stats"
     assert "setcap cap_net_raw" in get_linux_setcap_command()
-    print("  PASS: Windows ETW (IPv4/IPv6/DNS) & Linux AF_PACKET (VLAN/IPv4/IPv6/DNS) parsers verified!")
+    print("  PASS: Windows ETW (IPv4/IPv6/DNS), Linux AF_PACKET, per-PID isolation & cache pruning verified!")
+
+
+async def test_security_and_sqlite_regressions() -> None:
+    print("\n[TEST 5d] Security Hardening (Traversal/CORS/Host/WS-Origin/Traceroute) & SQLite Cascade...")
+    import tempfile
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    from backend.api.server import app as fastapi_app
+
+    # 1. ASGI HTTP security checks (path traversal, CORS, TrustedHost, traceroute input validation)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fastapi_app),
+        base_url="http://127.0.0.1:8765",
+    ) as client:
+        # [P0-1] Arbitrary local file read via backslash / slash traversal MUST be blocked
+        for bad_path in (
+            "/..%5c..%5cbackend%5cconfig.py",
+            "/..%2f..%2fbackend%5cconfig.py",
+            "/..%5c..%5cdata%5csettings.json",
+            "/api/does-not-exist",
+        ):
+            r = await client.get(bad_path)
+            body = r.text
+            assert "DEFAULT_SETTINGS" not in body and "SETTINGS_PATH" not in body and "poll_interval_ms" not in body, (
+                f"Path traversal leaked local file on {bad_path}!"
+            )
+
+        # [P0-2] Cross-origin browser request must NOT receive Access-Control-Allow-Origin
+        evil_cors = await client.get("/api/flows", headers={"Origin": "https://evil.example"})
+        assert "access-control-allow-origin" not in {k.lower() for k in evil_cors.headers.keys()}, (
+            f"CORS reflected untrusted origin: {evil_cors.headers}"
+        )
+        # Local origin IS allowed
+        good_cors = await client.get("/api/flows", headers={"Origin": "http://127.0.0.1:8765"})
+        assert good_cors.headers.get("access-control-allow-origin") == "http://127.0.0.1:8765"
+
+        # [P0-2] DNS rebinding Host header rejection
+        bad_host = await client.get("/api/flows", headers={"Host": "evil.example"})
+        assert bad_host.status_code == 400, f"Expected 400 for untrusted Host, got {bad_host.status_code}"
+
+        # [P0-4] Traceroute CLI injection / CIDR / loopback rejection
+        for bad_ip in ("-f", "--sport", "192.168.1.0/24", "127.0.0.1", "::1", "0.0.0.0", "google.com"):
+            tr_resp = await client.post("/api/traceroute", json={"target_ip": bad_ip})
+            assert tr_resp.status_code in (400, 422), (
+                f"Invalid traceroute target {bad_ip!r} should return 400/422, got {tr_resp.status_code}"
+            )
+
+    # [P0-2] WebSocket Origin enforcement via Starlette TestClient
+    with TestClient(fastapi_app, base_url="http://127.0.0.1:8765") as tc:
+        evil_rejected = False
+        try:
+            with tc.websocket_connect("/ws/live", headers={"origin": "https://evil.example"}) as ws:
+                ws.receive_text()
+        except (WebSocketDisconnect, Exception):
+            evil_rejected = True
+        assert evil_rejected, "WebSocket accepted untrusted cross-origin handshake!"
+
+        with tc.websocket_connect("/ws/live", headers={"origin": "http://127.0.0.1:8765"}) as ws:
+            msg = ws.receive_json()
+            assert msg.get("type") == "init_state"
+
+    # [P2-3 & P2-5] SQLite home_country persistence + atomic cascade deletion of snapshots AND traceroutes
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmp_db = NetScopeDatabase(Path(tmpd) / "test_netscope.db")
+        await tmp_db.initialize()
+        try:
+            home = HomeLocation(city="Mianwali", country="Pakistan", country_code="PK", lat=32.5839, lng=71.5370)
+            sess = await tmp_db.create_session("Cascade Test", home=home)
+            loaded = await tmp_db.get_session(sess.id)
+            assert loaded is not None and loaded.home_country == "Pakistan" and loaded.home_country_code == "PK"
+
+            sample_flow = ConnectionFlow(
+                flow_id="Test|TCP|1.1.1.1:443",
+                app_name="TestApp",
+                process_name="test.exe",
+                remote_ip="1.1.1.1",
+                remote_port=443,
+            )
+            await tmp_db.append_snapshot(sess.id, [sample_flow])
+            tr = TracerouteResult(id="tr-test-1", target_ip="1.1.1.1", started_at=time.time(), status="completed")
+            await tmp_db.save_traceroute(tr, session_id=sess.id)
+
+            assert await tmp_db.delete_session(sess.id) is True
+            assert tmp_db._conn is not None
+            snap_cnt = (await (await tmp_db._conn.execute("SELECT COUNT(*) FROM snapshots WHERE session_id = ?", (sess.id,))).fetchone())[0]
+            tr_cnt = (await (await tmp_db._conn.execute("SELECT COUNT(*) FROM traceroutes WHERE session_id = ?", (sess.id,))).fetchone())[0]
+            assert snap_cnt == 0 and tr_cnt == 0, f"Orphaned rows left after delete_session: snapshots={snap_cnt}, traceroutes={tr_cnt}"
+        finally:
+            await tmp_db.close()
+
+    print("  PASS: Path traversal, CORS, TrustedHost, WS Origin, traceroute validation & SQLite cascade verified!")
 
 
 async def test_geocoding_and_live_api(check_live: bool) -> None:
@@ -659,6 +788,7 @@ def main() -> int:
     test_satellites()
     test_focus_services_udp_and_ipv6_sniffer()
     test_cross_platform_native_kernel_capture()
+    asyncio.run(test_security_and_sqlite_regressions())
     asyncio.run(test_geocoding_and_live_api(check_live=check_live))
     print("\nALL AUTOMATED TESTS PASSED!")
     return 0

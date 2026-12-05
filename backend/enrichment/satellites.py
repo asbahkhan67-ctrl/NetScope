@@ -466,6 +466,101 @@ class SatelliteTracker:
             "tracks": tracks,
         }
 
+    def _propagate_leo_sats(self, ts: float) -> dict[str, list[dict[str, Any]]]:
+        """Propagate Starlink and OneWeb LEO satellites once for a given timestamp, grouped by constellation."""
+        by_const: dict[str, list[dict[str, Any]]] = {"starlink": [], "oneweb": []}
+        for el in self.elements:
+            const = str(el.get("constellation") or "")
+            if const not in by_const:
+                continue
+            pos = propagate_gp_element(el, ts)
+            if not pos:
+                continue
+            by_const[const].append({
+                "name": str(el.get("OBJECT_NAME") or "LEO-SAT"),
+                "norad_id": int(el.get("NORAD_CAT_ID") or 0),
+                "constellation": const,
+                "lat": pos["lat"],
+                "lng": pos["lng"],
+                "alt_km": pos["alt_km"],
+                "ecef": pos["ecef"],
+            })
+        return by_const
+
+    @staticmethod
+    def _segment_min_alt_km(
+        a: tuple[float, float, float], b: tuple[float, float, float]
+    ) -> float:
+        """Minimum altitude (km above Earth's surface) along the 3D straight segment A->B."""
+        dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        len2 = dx * dx + dy * dy + dz * dz
+        if len2 < 1e-9:
+            return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) - R_EARTH_KM
+        t = -(a[0] * dx + a[1] * dy + a[2] * dz) / len2
+        t = max(0.0, min(1.0, t))
+        px = a[0] + t * dx
+        py = a[1] + t * dy
+        pz = a[2] + t * dz
+        return math.sqrt(px * px + py * py + pz * pz) - R_EARTH_KM
+
+    @staticmethod
+    def _slerp_lat_lng(
+        a_ecef: tuple[float, float, float],
+        b_ecef: tuple[float, float, float],
+        frac: float,
+    ) -> tuple[float, float]:
+        """Spherical linear interpolation (slerp) between two ECEF points -> (lat_deg, lng_deg)."""
+        na = math.sqrt(a_ecef[0] ** 2 + a_ecef[1] ** 2 + a_ecef[2] ** 2) or 1.0
+        nb = math.sqrt(b_ecef[0] ** 2 + b_ecef[1] ** 2 + b_ecef[2] ** 2) or 1.0
+        u0 = (a_ecef[0] / na, a_ecef[1] / na, a_ecef[2] / na)
+        u1 = (b_ecef[0] / nb, b_ecef[1] / nb, b_ecef[2] / nb)
+        dot = max(-1.0, min(1.0, u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2]))
+        omega = math.acos(dot)
+        sin_om = math.sin(omega)
+        if sin_om > 1e-5:
+            w0 = math.sin((1.0 - frac) * omega) / sin_om
+            w1 = math.sin(frac * omega) / sin_om
+            ux = w0 * u0[0] + w1 * u1[0]
+            uy = w0 * u0[1] + w1 * u1[1]
+            uz = w0 * u0[2] + w1 * u1[2]
+        else:
+            # Nearly identical or antipodal: pick stable orthogonal fallback for antipodal
+            if dot < -0.9999:
+                # Orthogonal unit vector to u0
+                ref = (0.0, 0.0, 1.0) if abs(u0[2]) < 0.9 else (1.0, 0.0, 0.0)
+                ox = u0[1] * ref[2] - u0[2] * ref[1]
+                oy = u0[2] * ref[0] - u0[0] * ref[2]
+                oz = u0[0] * ref[1] - u0[1] * ref[0]
+                on = math.sqrt(ox * ox + oy * oy + oz * oz) or 1.0
+                ang = frac * math.pi
+                ux = math.cos(ang) * u0[0] + math.sin(ang) * (ox / on)
+                uy = math.cos(ang) * u0[1] + math.sin(ang) * (oy / on)
+                uz = math.cos(ang) * u0[2] + math.sin(ang) * (oz / on)
+            else:
+                ux = u0[0] * (1.0 - frac) + u1[0] * frac
+                uy = u0[1] * (1.0 - frac) + u1[1] * frac
+                uz = u0[2] * (1.0 - frac) + u1[2] * frac
+        mlat = math.atan2(uz, math.sqrt(ux * ux + uy * uy)) * RAD2DEG
+        mlng = math.atan2(uy, ux) * RAD2DEG
+        return round(mlat, 4), round(mlng, 4)
+
+    def compute_satellite_routes_batch(
+        self,
+        home_lat: float,
+        home_lng: float,
+        targets: list[tuple[str, float, float]],
+        ts: Optional[float] = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Propagate LEO satellites once and compute single-constellation routes for all targets."""
+        now = ts if ts is not None else time.time()
+        precomputed = self._propagate_leo_sats(now)
+        routes: dict[str, dict[str, Any]] = {}
+        for key, tlat, tlng in targets:
+            routes[key] = self.compute_satellite_route(
+                home_lat, home_lng, tlat, tlng, ts=now, precomputed_leo=precomputed
+            )
+        return routes
+
     def compute_satellite_route(
         self,
         home_lat: float,
@@ -473,32 +568,27 @@ class SatelliteTracker:
         target_lat: float,
         target_lng: float,
         ts: Optional[float] = None,
+        precomputed_leo: Optional[dict[str, list[dict[str, Any]]]] = None,
     ) -> dict[str, Any]:
         """
-        Compute a realistic live LEO Satellite Relay path (e.g. Starlink Optical ISL):
-          User Dish -> Nearest Overhead LEO Satellite -> [Optical Inter-Satellite Link(s)] -> Ground Gateway / Server
-        Uses real-time satellite positions, 3D slant distances, and vacuum speed-of-light latency!
+        Compute a physically valid single-constellation LEO Satellite Relay path (Starlink or OneWeb ISL):
+          User Dish -> Overhead LEO Satellite -> [Spherical Slerp Optical ISL Hop(s)] -> Ground Gateway / Server
+        Guarantees every ISL chain stays in one constellation and never intersects Earth's atmosphere/mantle.
         """
         now = ts if ts is not None else time.time()
         direct_km = haversine_km(home_lat, home_lng, target_lat, target_lng)
 
-        # Collect live LEO communications satellites (Starlink + OneWeb)
-        leo_sats: list[dict[str, Any]] = []
-        for el in self.elements:
-            if el.get("constellation") not in ("starlink", "oneweb"):
-                continue
-            pos = propagate_gp_element(el, now)
-            if not pos:
-                continue
-            leo_sats.append({
-                "name": str(el.get("OBJECT_NAME") or "LEO-SAT"),
-                "norad_id": int(el.get("NORAD_CAT_ID") or 0),
-                "constellation": str(el.get("constellation") or "starlink"),
-                "lat": pos["lat"],
-                "lng": pos["lng"],
-                "alt_km": pos["alt_km"],
-                "ecef": pos["ecef"],
-            })
+        by_const = precomputed_leo if precomputed_leo is not None else self._propagate_leo_sats(now)
+        # Stay strictly within a single optical-ISL constellation (Starlink preferred, OneWeb fallback)
+        if len(by_const.get("starlink", [])) >= 2:
+            const_name = "starlink"
+            leo_sats = by_const["starlink"]
+        elif len(by_const.get("oneweb", [])) >= 2:
+            const_name = "oneweb"
+            leo_sats = by_const["oneweb"]
+        else:
+            const_name = "starlink" if by_const.get("starlink") else "oneweb"
+            leo_sats = by_const.get(const_name, [])
 
         if not leo_sats:
             return {
@@ -513,32 +603,89 @@ class SatelliteTracker:
                 "full_path": [[round(home_lng, 4), round(home_lat, 4)], [round(target_lng, 4), round(target_lat, 4)]],
             }
 
-        # Pick nearest LEO satellite to home and nearest LEO satellite to target
-        sat_src = min(leo_sats, key=lambda s: haversine_km(home_lat, home_lng, s["lat"], s["lng"]))
-        sat_dst = min(leo_sats, key=lambda s: haversine_km(target_lat, target_lng, s["lat"], s["lng"]))
+        def _pick_endpoint_sat(lat: float, lng: float) -> dict[str, Any]:
+            best_visible: Optional[tuple[float, dict[str, Any]]] = None
+            best_any: Optional[tuple[float, dict[str, Any]]] = None
+            for s in leo_sats:
+                ex, ey, ez = s["ecef"]
+                el_deg, slant = _elevation_deg(lat, lng, ex, ey, ez)
+                if el_deg >= 5.0:
+                    if best_visible is None or slant < best_visible[0]:
+                        best_visible = (slant, s)
+                if best_any is None or el_deg > best_any[0]:
+                    best_any = (el_deg, s)
+            return best_visible[1] if best_visible is not None else best_any[1]  # type: ignore[index]
+
+        sat_src = _pick_endpoint_sat(home_lat, home_lng)
+        sat_dst = _pick_endpoint_sat(target_lat, target_lng)
 
         relay_chain: list[dict[str, Any]] = [sat_src]
+        used_ids = {sat_src["norad_id"], sat_dst["norad_id"]}
         if sat_dst["norad_id"] != sat_src["norad_id"]:
-            # If the two endpoint satellites are > 2600 km apart, pick 1-2 laser ISL hops along the spherical arc
-            sep_km = haversine_km(sat_src["lat"], sat_src["lng"], sat_dst["lat"], sat_dst["lng"])
-            num_mids = 2 if sep_km > 6500.0 else (1 if sep_km > 2600.0 else 0)
-            used_ids = {sat_src["norad_id"], sat_dst["norad_id"]}
+            # Spherical central angle Omega determines how many LEO ISL hops are needed to stay above 80 km
+            na = math.sqrt(sum(c * c for c in sat_src["ecef"])) or 1.0
+            nb = math.sqrt(sum(c * c for c in sat_dst["ecef"])) or 1.0
+            dot = max(
+                -1.0,
+                min(
+                    1.0,
+                    sum(sat_src["ecef"][i] * sat_dst["ecef"][i] for i in range(3)) / (na * nb),
+                ),
+            )
+            omega = math.acos(dot)
+            num_mids = min(6, max(0, math.ceil(omega / 0.48) - 1))
+
             for step_i in range(1, num_mids + 1):
                 frac = step_i / (num_mids + 1)
-                mx = sat_src["ecef"][0] * (1.0 - frac) + sat_dst["ecef"][0] * frac
-                my = sat_src["ecef"][1] * (1.0 - frac) + sat_dst["ecef"][1] * frac
-                mz = sat_src["ecef"][2] * (1.0 - frac) + sat_dst["ecef"][2] * frac
-                mlat = math.atan2(mz, math.sqrt(mx * mx + my * my)) * RAD2DEG
-                mlng = math.atan2(my, mx) * RAD2DEG
+                mlat, mlng = self._slerp_lat_lng(sat_src["ecef"], sat_dst["ecef"], frac)
                 cand = min(
                     (s for s in leo_sats if s["norad_id"] not in used_ids),
                     key=lambda s: haversine_km(mlat, mlng, s["lat"], s["lng"]),
                     default=None,
                 )
-                if cand and haversine_km(mlat, mlng, cand["lat"], cand["lng"]) < 2400.0:
+                if cand and haversine_km(mlat, mlng, cand["lat"], cand["lng"]) < 2200.0:
                     relay_chain.append(cand)
                     used_ids.add(cand["norad_id"])
             relay_chain.append(sat_dst)
+
+        # Enforce strict orbital clearance (>= 50 km min altitude) on EVERY consecutive ISL chord:
+        # if sparse catalog sampling leaves a wide ocean gap, insert a shell relay along the slerp arc!
+        for _pass in range(4):
+            fixed: list[dict[str, Any]] = [relay_chain[0]]
+            inserted_any = False
+            for nxt in relay_chain[1:]:
+                prev = fixed[-1]
+                if self._segment_min_alt_km(prev["ecef"], nxt["ecef"]) < 50.0:
+                    mlat, mlng = self._slerp_lat_lng(prev["ecef"], nxt["ecef"], 0.5)
+                    avg_alt = round((prev["alt_km"] + nxt["alt_km"]) / 2.0, 1)
+                    cand = min(
+                        (s for s in leo_sats if s["norad_id"] not in used_ids),
+                        key=lambda s: haversine_km(mlat, mlng, s["lat"], s["lng"]),
+                        default=None,
+                    )
+                    if (
+                        cand
+                        and haversine_km(mlat, mlng, cand["lat"], cand["lng"]) < 1400.0
+                        and self._segment_min_alt_km(prev["ecef"], cand["ecef"]) >= 50.0
+                        and self._segment_min_alt_km(cand["ecef"], nxt["ecef"]) >= 50.0
+                    ):
+                        fixed.append(cand)
+                        used_ids.add(cand["norad_id"])
+                    else:
+                        fixed.append({
+                            "name": f"{const_name.upper()}-ISL",
+                            "norad_id": 0,
+                            "constellation": const_name,
+                            "lat": mlat,
+                            "lng": mlng,
+                            "alt_km": avg_alt,
+                            "ecef": _llh_to_ecef(mlat, mlng, avg_alt),
+                        })
+                    inserted_any = True
+                fixed.append(nxt)
+            relay_chain = fixed
+            if not inserted_any:
+                break
 
         # Compute exact 3D Euclidean slant distance (ground -> sat_0 -> ... -> sat_k -> target)
         def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:

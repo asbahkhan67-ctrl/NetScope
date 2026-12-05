@@ -62,6 +62,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "poll_interval_ms": 500,
     "flow_expiry_seconds": 45,
+    "passive_mode": False,
     "maptiler_key": "",
     "mapbox_token": "",
 }
@@ -81,7 +82,7 @@ def load_settings() -> dict[str, Any]:
             if isinstance(saved, dict):
                 if isinstance(saved.get("home"), dict):
                     settings["home"].update(saved["home"])
-                for k in ("poll_interval_ms", "flow_expiry_seconds", "maptiler_key", "mapbox_token"):
+                for k in ("poll_interval_ms", "flow_expiry_seconds", "passive_mode", "maptiler_key", "mapbox_token"):
                     if k in saved:
                         settings[k] = saved[k]
         except Exception:

@@ -29,6 +29,15 @@ export function cableRouteKey(
   return `${home.lat.toFixed(2)},${home.lng.toFixed(2)},${hc}->${flow.lat.toFixed(2)},${flow.lng.toFixed(2)},${fc}|${wpSig}|${asnSig}`;
 }
 
+export function satelliteRouteKey(
+  home: { lat: number; lng: number },
+  flow: { lat: number; lng: number },
+): string {
+  return `${home.lat.toFixed(2)},${home.lng.toFixed(2)}->${flow.lat.toFixed(2)},${flow.lng.toFixed(2)}`;
+}
+
+const MAX_CACHED_ROUTES = 1500;
+
 /**
  * Fetches and caches real Dijkstra submarine-cable paths from /api/cable-routes
  * for every unique server city currently on the globe.
@@ -112,6 +121,16 @@ export function useCableRoutes(
             for (const [k, v] of Object.entries(data.routes)) {
               next.set(k, v as CableRouteInfo);
             }
+            if (next.size > MAX_CACHED_ROUTES) {
+              const overflow = next.size - MAX_CACHED_ROUTES;
+              let removed = 0;
+              for (const oldKey of next.keys()) {
+                if (removed >= overflow) break;
+                next.delete(oldKey);
+                requestedRef.current.delete(oldKey);
+                removed += 1;
+              }
+            }
             return next;
           });
         })
@@ -166,37 +185,49 @@ export function useSatelliteRoutes(
       const seen = new Set<string>();
       for (const f of currentFlows) {
         if (!enabled && f.transport_medium !== 'satellite') continue;
-        const key = cableRouteKey(home, f);
+        const key = satelliteRouteKey(home, f);
         if (seen.has(key)) continue;
         seen.add(key);
         targets.push({ key, lat: f.lat, lng: f.lng, country: f.country || '' });
       }
       if (targets.length === 0) return;
 
-      fetch('/api/satellite-routes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          home_lat: home.lat,
-          home_lng: home.lng,
-          home_country: home.country || 'Pakistan',
-          targets,
-        }),
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (!mountedRef.current || !data?.routes) return;
-          setRoutes((prev) => {
-            const next = new Map(prev);
-            for (const [k, v] of Object.entries(data.routes)) {
-              next.set(k, v as SatelliteRouteInfo);
-            }
-            return next;
-          });
+      for (let offset = 0; offset < targets.length; offset += 100) {
+        const batch = targets.slice(offset, offset + 100);
+        fetch('/api/satellite-routes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            home_lat: home.lat,
+            home_lng: home.lng,
+            home_country: home.country || 'Pakistan',
+            targets: batch,
+          }),
         })
-        .catch(() => {
-          // ignore transient errors
-        });
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            if (!mountedRef.current || !data?.routes) return;
+            setRoutes((prev) => {
+              const next = new Map(prev);
+              for (const [k, v] of Object.entries(data.routes)) {
+                next.set(k, v as SatelliteRouteInfo);
+              }
+              if (next.size > MAX_CACHED_ROUTES) {
+                const overflow = next.size - MAX_CACHED_ROUTES;
+                let removed = 0;
+                for (const oldKey of next.keys()) {
+                  if (removed >= overflow) break;
+                  next.delete(oldKey);
+                  removed += 1;
+                }
+              }
+              return next;
+            });
+          })
+          .catch(() => {
+            // ignore transient errors
+          });
+      }
     };
 
     fetchBatch();

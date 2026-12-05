@@ -33,7 +33,22 @@ def _ensure_safe_stdio() -> None:
         sys.stderr = io.StringIO()
 
 
-def _find_available_port(host: str, preferred_port: int) -> int:
+def _wait_for_port_release(host: str, port: int, timeout: float = 5.0) -> bool:
+    """Wait up to `timeout` seconds for a restarting parent process to release `host:port`."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, port))
+                return True
+            except OSError:
+                time.sleep(0.15)
+    return False
+
+
+def _find_available_port(host: str, preferred_port: int, wait_first: bool = False) -> int:
+    if wait_first and _wait_for_port_release(host, preferred_port, timeout=5.0):
+        return preferred_port
     for port in (preferred_port, *range(preferred_port + 1, preferred_port + 20)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
@@ -73,18 +88,37 @@ def main() -> int:
         action="store_true",
         help="Run only the FastAPI backend server",
     )
+    parser.add_argument(
+        "--wait-port",
+        action="store_true",
+        help="Wait briefly for the preferred port to be released by an elevating parent instance",
+    )
     args = parser.parse_args()
 
     is_frozen = getattr(sys, "frozen", False)
     log_cfg = None if is_frozen else uvicorn.config.LOGGING_CONFIG
 
     if args.server_only:
-        url = f"http://{args.host}:{args.port}"
+        port = _find_available_port(args.host, args.port, wait_first=args.wait_port) if args.wait_port else args.port
+        url = f"http://{args.host}:{port}"
+        fastapi_app.state.active_host = args.host
+        fastapi_app.state.active_port = port
+        fastapi_app.state.launch_browser = False
+        fastapi_app.state.launch_server_only = True
+        server_config = uvicorn.Config(
+            fastapi_app,
+            host=args.host,
+            port=port,
+            log_level="info",
+            log_config=log_cfg,
+        )
+        server = uvicorn.Server(server_config)
+        fastapi_app.state.uvicorn_server = server
         print(f"NetScope Backend running at {url}")
-        uvicorn.run(fastapi_app, host=args.host, port=args.port, log_level="info", log_config=log_cfg)
+        server.run()
         return 0
 
-    port = _find_available_port(args.host, args.port)
+    port = _find_available_port(args.host, args.port, wait_first=args.wait_port)
     url = f"http://{args.host}:{port}"
 
     server_config = uvicorn.Config(
@@ -95,6 +129,11 @@ def main() -> int:
         log_config=log_cfg,
     )
     server = uvicorn.Server(server_config)
+    fastapi_app.state.active_host = args.host
+    fastapi_app.state.active_port = port
+    fastapi_app.state.uvicorn_server = server
+    fastapi_app.state.launch_browser = bool(args.browser)
+    fastapi_app.state.launch_server_only = False
     server_thread = threading.Thread(target=server.run, name="netscope-uvicorn", daemon=True)
     server_thread.start()
 

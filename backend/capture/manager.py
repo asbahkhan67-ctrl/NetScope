@@ -11,11 +11,17 @@ import ipaddress
 import json
 import re
 import socket
+import threading
 import time
 from typing import Any, Awaitable, Callable, Optional
 
 from backend.capture.dns_fallback import DnsFallbackResolver
-from backend.capture.fast_tracer import EnrichedTraceSummary, run_fast_parallel_trace
+from backend.capture.fast_tracer import (
+    EnrichedTraceSummary,
+    run_fast_parallel_trace,
+    win32_icmp_min_rtt,
+    win32_parallel_icmp_ready,
+)
 from backend.capture.psutil_poller import (
     PsutilPoller,
     RawSocketSample,
@@ -77,14 +83,16 @@ DeltaCallback = Callable[[dict[str, Any]], Awaitable[None]]
 class CaptureManager:
     """Central live telemetry manager feeding WebSockets and SQLite recording."""
 
-    def __init__(self) -> None:
+    def __init__(self, lazy: bool = False) -> None:
         self.settings = load_settings()
         self.home = HomeLocation(**self.settings["home"])
-        self.geoip = GeoIPEnricher()
-        self.classifier = TrafficClassifier()
-        self.cable_router = SubmarineCableRouter()
-        self.ground_stations = GroundStationRegistry()
-        self.satellite_tracker = SatelliteTracker()
+        self._init_lock = threading.Lock()
+        self._initialized: bool = False
+        self._geoip: Optional[GeoIPEnricher] = None
+        self._classifier: Optional[TrafficClassifier] = None
+        self._cable_router: Optional[SubmarineCableRouter] = None
+        self._ground_stations: Optional[GroundStationRegistry] = None
+        self._satellite_tracker: Optional[SatelliteTracker] = None
         self.poller = PsutilPoller()
         self.native_capture = NativeKernelCapture()
         self.sniffer = ScapySniffer()
@@ -97,6 +105,7 @@ class CaptureManager:
         self.lan_skipped_count: int = 0
         self.udp_sockets_hidden: int = 0
         self.demo_mode: bool = False
+        self.passive_mode: bool = bool(self.settings.get("passive_mode", False))
 
         # Live RTT cache: ip -> (rtt_ms or None, timestamp)
         self._rtt_cache: dict[str, tuple[Optional[float], float]] = {}
@@ -135,12 +144,64 @@ class CaptureManager:
         self._cables_geojson: Optional[dict[str, Any]] = None
         self._landing_points_geojson: Optional[dict[str, Any]] = None
         self.cable_count: int = 0
-        self._load_cables()
 
         # Subscribers (WebSocket broadcast hooks)
         self._subscribers: set[DeltaCallback] = set()
         self._poll_task: Optional[asyncio.Task] = None
         self._running = False
+
+        if not lazy:
+            self.ensure_initialized()
+
+    def ensure_initialized(self) -> None:
+        """Thread-safely load heavy offline datasets (GeoIP MMDB, trackers, cables, satellites) once."""
+        if self._initialized:
+            return
+        with self._init_lock:
+            if self._initialized:
+                return
+            self._geoip = GeoIPEnricher()
+            self._classifier = TrafficClassifier()
+            self._cable_router = SubmarineCableRouter()
+            self._ground_stations = GroundStationRegistry()
+            self._satellite_tracker = SatelliteTracker()
+            self._load_cables()
+            self._initialized = True
+
+    @property
+    def geoip(self) -> GeoIPEnricher:
+        if not self._initialized:
+            self.ensure_initialized()
+        assert self._geoip is not None
+        return self._geoip
+
+    @property
+    def classifier(self) -> TrafficClassifier:
+        if not self._initialized:
+            self.ensure_initialized()
+        assert self._classifier is not None
+        return self._classifier
+
+    @property
+    def cable_router(self) -> SubmarineCableRouter:
+        if not self._initialized:
+            self.ensure_initialized()
+        assert self._cable_router is not None
+        return self._cable_router
+
+    @property
+    def ground_stations(self) -> GroundStationRegistry:
+        if not self._initialized:
+            self.ensure_initialized()
+        assert self._ground_stations is not None
+        return self._ground_stations
+
+    @property
+    def satellite_tracker(self) -> SatelliteTracker:
+        if not self._initialized:
+            self.ensure_initialized()
+        assert self._satellite_tracker is not None
+        return self._satellite_tracker
 
     def _load_cables(self) -> None:
         cables_path = CABLES_DIR / "cables.geojson"
@@ -179,6 +240,7 @@ class CaptureManager:
                 self._landing_points_geojson = None
 
     def get_cables_payload(self) -> dict[str, Any]:
+        self.ensure_initialized()
         return {
             "cables": self._cables_geojson or {"type": "FeatureCollection", "features": []},
             "landing_points": self._landing_points_geojson or {"type": "FeatureCollection", "features": []},
@@ -210,6 +272,7 @@ class CaptureManager:
     async def start(self) -> None:
         if self._running:
             return
+        self.ensure_initialized()
         self._running = True
 
         # Tier 1 (Zero-Driver Native Kernel Capture): Windows ETW (when Admin) or Linux AF_PACKET (when root/CAP_NET_RAW)
@@ -218,7 +281,7 @@ class CaptureManager:
         if not self.native_capture.active and is_pcap_driver_present():
             self.sniffer.start()
         self.traceroute_runner = TracerouteRunner(
-            geoip=self.geoip, scapy_active=self.full_capture_active
+            geoip=self.geoip, scapy_active=self.sniffer.active
         )
 
         # Auto-detect home city & live Cloudflare BGP PoP in background (privacy-safe)
@@ -383,7 +446,8 @@ class CaptureManager:
                 pass
         self.native_capture.stop()
         self.sniffer.stop()
-        self.geoip.close()
+        if self._geoip is not None:
+            self._geoip.close()
 
     def update_home_location(self, new_home: HomeLocation) -> HomeLocation:
         # Preserve live Cloudflare edge / public IP metadata if not overwritten
@@ -410,7 +474,14 @@ class CaptureManager:
             self.demo_simulator.reset()
         return self.demo_mode
 
+    def set_passive_mode(self, enabled: bool) -> bool:
+        self.passive_mode = bool(enabled)
+        self.settings["passive_mode"] = self.passive_mode
+        save_settings(self.settings)
+        return self.passive_mode
+
     def get_status(self) -> EngineStatus:
+        self.ensure_initialized()
         plat = get_platform_name()
         if self.demo_mode:
             mode = "demo"
@@ -454,6 +525,7 @@ class CaptureManager:
             recording_session_id=self.recording_session_id,
             recording_started_at=self.recording_started_at,
             demo_mode=self.demo_mode,
+            passive_mode=self.passive_mode,
             lan_skipped_count=self.lan_skipped_count,
             udp_sockets_hidden=0 if (self.full_capture_active or self.demo_mode) else self.udp_sockets_hidden,
         )
@@ -465,7 +537,7 @@ class CaptureManager:
         if not self.full_capture_active and is_pcap_driver_present():
             self.sniffer.start()
         if self.traceroute_runner is not None:
-            self.traceroute_runner.scapy_active = self.full_capture_active
+            self.traceroute_runner.scapy_active = self.sniffer.active
         await self.broadcast(self.get_initial_snapshot())
         return self.get_status()
 
@@ -574,9 +646,19 @@ class CaptureManager:
             return None
 
     async def _icmp_ping_rtt(self, ip: str, count: int = 2) -> Optional[float]:
-        """Non-blocking multi-sample OS ICMP ping probe returning minimum propagation RTT."""
+        """Non-blocking multi-sample OS ICMP ping probe returning minimum propagation RTT (locale-independent on Windows)."""
         try:
             n = max(1, min(3, count))
+            if self._platform == "windows" and win32_parallel_icmp_ready():
+                loop = asyncio.get_running_loop()
+                win_rtt = await asyncio.wait_for(
+                    loop.run_in_executor(None, win32_icmp_min_rtt, ip, n, 900),
+                    timeout=3.0,
+                )
+                if win_rtt is not None:
+                    return win_rtt
+                return None
+
             if self._platform == "windows":
                 cmd = ["ping", "-n", str(n), "-w", "950", ip]
                 kwargs: dict[str, Any] = {
@@ -584,7 +666,7 @@ class CaptureManager:
                 }
             else:
                 is_v6 = ":" in ip
-                cmd = ["ping6" if is_v6 else "ping", "-c", str(n), "-i", "0.2", "-W", "1", ip]
+                cmd = ["ping6" if is_v6 else "ping", "-c", str(n), "-i", "0.2", "-W", "1", "--", ip]
                 kwargs = {}
 
             proc = await asyncio.create_subprocess_exec(
@@ -631,7 +713,7 @@ class CaptureManager:
           - Measures fast TCP handshake RTT + 2-packet ICMP minimum RTT so single-packet wireless
             wake-up spikes never hide speed-of-light GeoIP violations!
         """
-        if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+        if self.passive_mode or not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
             return
         now = time.time()
         cached = self._rtt_cache.get(ip)
@@ -683,7 +765,7 @@ class CaptureManager:
         Verify exact serving CDN/Anycast Edge IATA PoP via HTTP/HTTPS response headers
         (`CF-RAY`, `/cdn-cgi/trace`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`).
         """
-        if port not in (80, 443, 8080, 8443) or not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+        if self.passive_mode or port not in (80, 443, 8080, 8443) or not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
             return
         now = time.time()
         cached = self._edge_pop_cache.get(ip)
@@ -717,7 +799,7 @@ class CaptureManager:
           - Captures real intermediate travel cities, transit carrier ASNs (for real cable ownership matching),
             minimum final-hop RTT, and live satellite hop signatures!
         """
-        if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+        if self.passive_mode or not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
             return
         sub = self._subnet_key(ip)
         now = time.time()
@@ -827,7 +909,7 @@ class CaptureManager:
         claimed location, run one lightweight background mini-traceroute (cached per /24 or /48 subnet)
         to discover the real transit router city right before that server!
         """
-        if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
+        if self.passive_mode or not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
             return
         sub = self._subnet_key(ip)
         now = time.time()
@@ -847,7 +929,7 @@ class CaptureManager:
                         "creationflags": getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000)
                     }
                 else:
-                    cmd = ["traceroute", "-n", "-w", "1", "-q", "1", "-m", "14", ip]
+                    cmd = ["traceroute", "-n", "-w", "1", "-q", "1", "-m", "14", "--", ip]
                     kwargs = {}
 
                 proc = await asyncio.create_subprocess_exec(
@@ -946,6 +1028,34 @@ class CaptureManager:
         ):
             await self._refresh_home_location(force=True)
 
+    def _prune_caches(self, now: float) -> None:
+        """Periodically prune all in-memory RTT, edge-PoP, traceroute, DNS, and sniffer caches."""
+        ttl = 1800.0
+        max_entries = 2048
+        cutoff = now - ttl
+        for cache in (self._rtt_cache, self._edge_pop_cache, self._hop_geo_cache, self._auto_trace_cache):
+            for k in [k for k, v in cache.items() if v[1] < cutoff]:
+                cache.pop(k, None)
+            if len(cache) > max_entries:
+                ordered = sorted(cache.items(), key=lambda kv: kv[1][1])
+                for k, _ in ordered[: len(cache) - max_entries]:
+                    cache.pop(k, None)
+
+        # Keep at most the 32 most recent manual traceroutes in memory
+        if len(self.active_traces) > 32:
+            ordered_tr = sorted(self.active_traces.items(), key=lambda kv: kv[1].started_at)
+            for k, _ in ordered_tr[: len(self.active_traces) - 32]:
+                self.active_traces.pop(k, None)
+
+        # Prune stale _prev_bytes keys no longer in active flows
+        if len(self._prev_bytes) > max_entries:
+            for fid in [fid for fid in self._prev_bytes if fid not in self.flows]:
+                self._prev_bytes.pop(fid, None)
+
+        self.native_capture.prune(now)
+        self.sniffer.prune(now)
+        self.dns_fallback.prune(now)
+
     async def _poll_loop(self) -> None:
         loop = asyncio.get_running_loop()
         interval_sec = max(0.35, float(self.settings.get("poll_interval_ms", 500)) / 1000.0)
@@ -969,6 +1079,8 @@ class CaptureManager:
                     )
 
                 tick_counter += 1
+                if tick_counter % 60 == 0:
+                    self._prune_caches(now)
 
                 # Record active flows to SQLite every 2 ticks (~1s) when recording
                 if (
@@ -993,7 +1105,7 @@ class CaptureManager:
                         "bps_out": round(bps_out, 1),
                     },
                     "lan_skipped_count": self.lan_skipped_count,
-                    "udp_sockets_hidden": 0 if (self.sniffer.active or self.demo_mode) else self.udp_sockets_hidden,
+                    "udp_sockets_hidden": 0 if (self.full_capture_active or self.demo_mode) else self.udp_sockets_hidden,
                 }
                 if tick_counter % 4 == 0 or added or expired:
                     payload["privacy"] = self.get_privacy_report().model_dump()
@@ -1168,22 +1280,23 @@ class CaptureManager:
                 cnames = fb_rec.cname_chain
                 domain_source = fb_rec.source  # "os_cache", "tls_cert", or "rdns"
 
-            # Always schedule background PTR (for router IATA codes) and TLS Cert SAN inspection if needed
-            self.dns_fallback.schedule_rdns(s.remote_ip, loop)
-            if not scapy_rec and s.protocol == "TCP":
-                self.dns_fallback.schedule_tls_cert(s.remote_ip, s.remote_port, loop)
+            # Schedule background PTR / TLS Cert / RTT / Auto-Trace probes unless Strict Passive Mode is enabled
+            if not self.passive_mode:
+                self.dns_fallback.schedule_rdns(s.remote_ip, loop)
+                if not scapy_rec and s.protocol == "TCP":
+                    self.dns_fallback.schedule_tls_cert(s.remote_ip, s.remote_port, loop)
 
             # Universal Minimum-RTT measurement for EVERY app (TCP + UDP)
             rtt_entry = self._rtt_cache.get(s.remote_ip)
             rtt_ms = rtt_entry[0] if rtt_entry else None
-            if rtt_entry is None:
+            if rtt_entry is None and not self.passive_mode:
                 self._schedule_rtt_probe(s.remote_ip, s.remote_port, s.protocol, loop)
 
             claimed_fiber_rtt = self._claimed_fiber_rtt(raw_geo)
             sub_key = self._subnet_key(s.remote_ip)
             trace_entry = self._auto_trace_cache.get(sub_key)
             trace_summary = trace_entry[0] if trace_entry else None
-            if trace_entry is None:
+            if trace_entry is None and not self.passive_mode:
                 self._schedule_auto_trace(s.remote_ip, s.remote_port, loop)
 
             hop_entry = self._hop_geo_cache.get(sub_key)
@@ -1215,8 +1328,8 @@ class CaptureManager:
                 fiber_km_fn=self._fiber_km_from_home,
             )
 
-            # Verify exact serving PoP via HTTP/HTTPS edge headers (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`)
-            if edge_entry is None and s.remote_port in (80, 443, 8080, 8443):
+            # Verify exact serving PoP via HTTPS/HTTP edge headers (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`)
+            if not self.passive_mode and edge_entry is None and s.remote_port in (80, 443, 8080, 8443):
                 prov = detect_anycast_provider(
                     s.remote_ip,
                     asn=int(raw_geo.get("asn") or 0),
@@ -1243,11 +1356,17 @@ class CaptureManager:
                 org_name=org_name,
             )
 
-            # Byte / throughput telemetry
+            # Byte / throughput telemetry (per-PID / per-local-port attributed to prevent double-counting!)
             existing = self.flows.get(s.flow_id)
+            flow_pids = s.pids if s.pids else ((s.pid,) if s.pid > 0 else ())
+            flow_lports = s.local_ports if s.local_ports else ((s.local_port,) if s.local_port > 0 else ())
             scapy_stats = (
-                self.native_capture.get_byte_stats(s.remote_ip, s.remote_port, s.protocol)
-                or self.sniffer.get_byte_stats(s.remote_ip, s.remote_port, s.protocol)
+                self.native_capture.get_byte_stats(
+                    s.remote_ip, s.remote_port, s.protocol, pids=flow_pids, local_ports=flow_lports
+                )
+                or self.sniffer.get_byte_stats(
+                    s.remote_ip, s.remote_port, s.protocol, local_ports=flow_lports
+                )
             )
             if scapy_stats is not None:
                 b_sent = scapy_stats.bytes_sent

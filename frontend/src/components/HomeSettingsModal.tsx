@@ -53,6 +53,7 @@ interface HomeSettingsModalProps {
     restarting: boolean;
     message: string;
   } | null>;
+  onTogglePassiveMode: (enabled: boolean) => Promise<void>;
   onStartPickOnGlobe: () => void;
 }
 
@@ -77,6 +78,7 @@ export function HomeSettingsModal({
   onDetectDeviceLocation,
   onRetryFullCapture,
   onElevateCapture,
+  onTogglePassiveMode,
   onStartPickOnGlobe,
 }: HomeSettingsModalProps) {
   const [city, setCity] = useState(home.city);
@@ -543,8 +545,22 @@ export function HomeSettingsModal({
 
               <span className="text-slate-400">Offline GeoIP City + ASN</span>
               <span className="text-emerald-300 flex items-center gap-1">
-                <CheckCircle2 className="w-3 h-3" />
-                {status?.geoip_city_loaded ? 'DB-IP Lite + Anycast Physics' : 'Missing'}
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                {status?.geoip_city_loaded ? (
+                  <span>
+                    <a
+                      href="https://db-ip.com"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline hover:text-emerald-200"
+                    >
+                      DB-IP Lite
+                    </a>{' '}
+                    + Anycast Physics
+                  </span>
+                ) : (
+                  'Missing'
+                )}
               </span>
 
               <span className="text-slate-400">TeleGeography Undersea Cables</span>
@@ -672,14 +688,28 @@ export function HomeSettingsModal({
             )}
           </div>
 
-          {/* Privacy Guarantee */}
-          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 flex items-start gap-2.5 text-[11px] text-emerald-200/90">
-            <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
-            <div>
-              <strong>Privacy-First Design:</strong> NetScope runs 100% locally and only inspects
-              connection headers (IP, port, protocol, DNS/TLS SNI hostname). Private messages,
-              passwords, and file contents are never read, decrypted, or uploaded.
+          {/* Privacy Guarantee + Optional Strict Passive Mode */}
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 space-y-2 text-[11px] text-emerald-200/90">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+              <div>
+                <strong>Privacy-First Design:</strong> NetScope runs 100% locally and only inspects
+                connection headers (IP, port, protocol, DNS/TLS SNI hostname). Private messages,
+                passwords, and file contents are never read, decrypted, or uploaded.
+              </div>
             </div>
+            <label className="flex items-center gap-2 pt-1.5 border-t border-emerald-500/20 text-[11px] text-emerald-100/90 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(status?.passive_mode)}
+                onChange={(e) => onTogglePassiveMode(e.target.checked)}
+                className="rounded border-emerald-500/50 bg-slate-900 text-emerald-500"
+              />
+              <span>
+                <strong>Strict Passive Mode:</strong> disable optional outbound RTT, rDNS, TLS cert,
+                edge PoP &amp; background auto-trace probes (uses strictly local/offline data only)
+              </span>
+            </label>
           </div>
         </div>
 

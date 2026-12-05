@@ -166,8 +166,43 @@ def win32_parallel_icmp_ready() -> bool:
     return _WIN32_ICMP_READY
 
 
+def win32_icmp_min_rtt(ip: str, count: int = 2, timeout_ms: int = 900) -> Optional[float]:
+    """
+    Locale-independent, zero-subprocess Windows ICMP echo probe using iphlpapi.dll
+    (IcmpSendEcho / Icmp6SendEcho2 with TTL=64). Works identically on every Windows language.
+    """
+    if not _WIN32_ICMP_READY:
+        return None
+    clean = (ip or "").split("%")[0].strip()
+    if not clean:
+        return None
+    try:
+        parsed = ipaddress.ip_address(clean)
+        if parsed.is_unspecified or parsed.is_multicast or parsed.is_loopback:
+            return None
+    except ValueError:
+        return None
+
+    samples: list[float] = []
+    n = max(1, min(3, count))
+    is_v6 = parsed.version == 6
+    dst_bytes = parsed.packed if is_v6 else None
+    dst_addr = struct.unpack("I", parsed.packed)[0] if not is_v6 else 0
+
+    for _ in range(n):
+        probe = (
+            _probe_win32_v6_ttl(dst_bytes, parsed.compressed, 64, timeout_ms)  # type: ignore[arg-type]
+            if is_v6
+            else _probe_win32_v4_ttl(dst_addr, parsed.compressed, 64, timeout_ms)
+        )
+        if probe.reached_target and probe.rtt_ms is not None and probe.rtt_ms >= 0:
+            samples.append(max(0.5, float(probe.rtt_ms)))
+    return round(min(samples), 1) if samples else None
+
+
 def _cached_rdns(ip: str, timeout: float = 0.85) -> str:
-    """Fast thread-safe cached reverse-DNS lookup for transit routers."""
+    """Fast thread-safe cached reverse-DNS lookup for transit routers (never mutates global socket timeout)."""
+    _ = timeout  # Bounded by caller ThreadPoolExecutor / asyncio.wait_for
     if not ip or is_local_or_private(ip) or is_local_ipv6_lan(ip):
         return ""
     now = time.time()
@@ -178,13 +213,8 @@ def _cached_rdns(ip: str, timeout: float = 0.85) -> str:
 
     host = ""
     try:
-        old_to = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(timeout)
-        try:
-            res = socket.gethostbyaddr(ip.split("%")[0].strip())[0]
-            host = res.strip().lower().rstrip(".")
-        finally:
-            socket.setdefaulttimeout(old_to)
+        res = socket.gethostbyaddr(ip.split("%")[0].strip())[0]
+        host = res.strip().lower().rstrip(".")
     except Exception:
         host = ""
 
@@ -284,8 +314,15 @@ def _probe_win32_v6_ttl(dst_bytes: bytes, target_ip: str, ttl: int, timeout_ms: 
 
 
 def _probe_linux_native(target_ip: str, max_hops: int) -> list[RawHopProbe]:
+    try:
+        parsed = ipaddress.ip_address((target_ip or "").split("%")[0].strip())
+        if parsed.is_unspecified or parsed.is_multicast or parsed.is_loopback:
+            return []
+        target_ip = parsed.compressed
+    except ValueError:
+        return []
     is_v6 = ":" in target_ip
-    cmd = ["traceroute", "-6" if is_v6 else "-4", "-n", "-w", "1", "-q", "1", "-m", str(max_hops), target_ip]
+    cmd = ["traceroute", "-6" if is_v6 else "-4", "-n", "-w", "1", "-q", "1", "-m", str(max_hops), "--", target_ip]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
         lines = proc.stdout.splitlines()

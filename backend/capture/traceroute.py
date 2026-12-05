@@ -53,13 +53,8 @@ def _extract_ip(text: str) -> str:
 
 def _quick_rdns(ip: str) -> str:
     try:
-        old_to = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(0.8)
-        try:
-            host, _, _ = socket.gethostbyaddr(ip)
-            return host.strip().lower().rstrip(".")
-        finally:
-            socket.setdefaulttimeout(old_to)
+        host, _, _ = socket.gethostbyaddr(ip)
+        return host.strip().lower().rstrip(".")
     except Exception:
         return ""
 
@@ -182,6 +177,30 @@ class TracerouteRunner:
         physical_coords: Optional[tuple[float, float]] = None,
     ) -> TracerouteResult:
         trace_id = f"tr-{uuid.uuid4().hex[:10]}"
+        # Defense-in-depth IP validation against CLI flag injection or CIDR/hostname probing
+        clean_ip = (target_ip or "").split("%")[0].strip()
+        try:
+            parsed_ip = ipaddress.ip_address(clean_ip)
+            if parsed_ip.is_unspecified or parsed_ip.is_multicast or parsed_ip.is_loopback:
+                raise ValueError("Target IP cannot be loopback, multicast, or unspecified")
+            target_ip = parsed_ip.compressed
+        except ValueError as exc:
+            err_res = TracerouteResult(
+                id=trace_id,
+                target_ip=clean_ip,
+                target_domain=target_domain,
+                app_name=app_name,
+                flow_id=flow_id,
+                started_at=time.time(),
+                completed_at=time.time(),
+                status="error",
+                engine="rejected",
+                hops=[],
+                error=str(exc),
+            )
+            await on_update(err_res, None)
+            return err_res
+
         use_fast_win32 = win32_parallel_icmp_ready()
         engine_name = (
             "win32_parallel_icmp"
@@ -284,7 +303,13 @@ class TracerouteRunner:
             is_to = not bool(hop_ip)
             hostname = ""
             if hop_ip and not is_local_or_private(hop_ip):
-                hostname = await loop.run_in_executor(None, _quick_rdns, hop_ip)
+                try:
+                    hostname = await asyncio.wait_for(
+                        loop.run_in_executor(None, _quick_rdns, hop_ip),
+                        timeout=0.9,
+                    )
+                except Exception:
+                    hostname = ""
 
             hop = self._enrich_hop(
                 ttl, hop_ip, rtt_ms, is_to, home, prev_lat, prev_lng, prev_rtt,
@@ -332,7 +357,7 @@ class TracerouteRunner:
             cmd = ["tracert", "-d", "-w", "900", "-h", str(max_hops), result.target_ip]
             kwargs = {"creationflags": getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000)}
         else:
-            cmd = ["traceroute", "-n", "-w", "1", "-q", "2", "-m", str(max_hops), result.target_ip]
+            cmd = ["traceroute", "-n", "-w", "1", "-q", "2", "-m", str(max_hops), "--", result.target_ip]
             kwargs = {}
 
         proc = await asyncio.create_subprocess_exec(
@@ -384,7 +409,13 @@ class TracerouteRunner:
 
             hostname = ""
             if hop_ip and not is_local_or_private(hop_ip):
-                hostname = await loop.run_in_executor(None, _quick_rdns, hop_ip)
+                try:
+                    hostname = await asyncio.wait_for(
+                        loop.run_in_executor(None, _quick_rdns, hop_ip),
+                        timeout=0.9,
+                    )
+                except Exception:
+                    hostname = ""
 
             hop = self._enrich_hop(
                 ttl, hop_ip, avg_rtt, is_timeout, home, prev_lat, prev_lng, prev_rtt,

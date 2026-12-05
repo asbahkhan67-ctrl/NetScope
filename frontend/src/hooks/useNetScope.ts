@@ -11,6 +11,7 @@ import type {
   SessionRecord,
   TracerouteResult,
 } from '../types/network';
+import { computeReplayBwHistory, computeReplayPrivacy } from '../utils/replayStats';
 
 const DEFAULT_HOME: HomeLocation = {
   city: 'Mianwali',
@@ -266,10 +267,13 @@ export function useNetScope() {
   const displayedHome = useMemo<HomeLocation>(() => {
     if (replaySession) {
       return {
-        ...home,
         city: replaySession.home_city,
+        country: replaySession.home_country || '',
+        country_code: replaySession.home_country_code || 'XX',
         lat: replaySession.home_lat,
         lng: replaySession.home_lng,
+        public_ip: '',
+        auto_detect: false,
       };
     }
     return home;
@@ -282,6 +286,21 @@ export function useNetScope() {
     }
     return Array.from(flowsMap.values());
   }, [replaySession, replayFrames, replayIndex, flowsMap]);
+
+  const displayedPrivacy = useMemo<PrivacyReport>(() => {
+    if (replaySession) {
+      return computeReplayPrivacy(displayedFlows);
+    }
+    return privacy;
+  }, [replaySession, displayedFlows, privacy]);
+
+  const replayBw = useMemo(() => {
+    if (!replaySession) return null;
+    return computeReplayBwHistory(replayFrames, replayIndex);
+  }, [replaySession, replayFrames, replayIndex]);
+
+  const displayedBandwidth = replayBw ? replayBw.current : bandwidth;
+  const displayedBwHistory = replayBw ? replayBw.history : bwHistory;
 
   // Actions
   const triggerTraceroute = useCallback(async (flow: ConnectionFlow) => {
@@ -573,14 +592,30 @@ export function useNetScope() {
     return null;
   }, []);
 
+  const togglePassiveMode = useCallback(async (enabled: boolean) => {
+    try {
+      const res = await fetch('/api/settings/passive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.status) setStatus(data.status);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   return {
     connected,
     status,
     home: displayedHome,
     flows: displayedFlows,
-    privacy,
-    bandwidth,
-    bwHistory,
+    privacy: displayedPrivacy,
+    bandwidth: displayedBandwidth,
+    bwHistory: displayedBwHistory,
     activeTrace,
     cables,
     groundStations,
@@ -597,6 +632,7 @@ export function useNetScope() {
     triggerTraceroute,
     clearTrace,
     toggleDemoMode,
+    togglePassiveMode,
     startRecording,
     stopRecording,
     loadReplaySession,

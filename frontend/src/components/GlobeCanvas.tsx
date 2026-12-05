@@ -31,12 +31,13 @@ import {
   spreadDuplicateCoord,
   type Coord2D,
 } from '../utils/geo';
-import { cableRouteKey } from '../hooks/useCableRoutes';
+import { cableRouteKey, satelliteRouteKey } from '../hooks/useCableRoutes';
 import { categoryBadgeStyle, countryFlag, formatBps, formatDistance } from '../utils/format';
 import { buildSolarTerminatorGeoJSON, registerLiveSolarProtocol } from '../utils/solarEarth';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 
-// Point MapLibre GL JS v6 explicitly at its ES module worker bundled in /public
-maplibregl.setWorkerUrl('/maplibre-gl-worker.mjs');
+// Point MapLibre GL JS v6 at its Vite-bundled worker matching the exact installed maplibre-gl package
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 registerLiveSolarProtocol(maplibregl);
 
 export interface GlobeCanvasHandle {
@@ -828,8 +829,9 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
         const arcSegments = splitAntimeridian(arcPoints);
 
         const rKey = cableRouteKey(home, f);
+        const sKey = satelliteRouteKey(home, f);
         const cRoute = cableRoutes.get(rKey) ?? null;
-        const sRoute = satelliteRoutes.get(rKey) ?? null;
+        const sRoute = satelliteRoutes.get(sKey) ?? null;
         routeLookup.set(f.flow_id, cRoute);
         satRouteLookup.set(f.flow_id, sRoute);
 
@@ -1019,7 +1021,11 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
         pitch: 12,
         bearing: 0,
         canvasContextAttributes: { antialias: true },
-        attributionControl: { compact: true },
+        attributionControl: {
+          compact: true,
+          customAttribution:
+            '<a href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>',
+        },
       });
       mapRef.current = map;
 

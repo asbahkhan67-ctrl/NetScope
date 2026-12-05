@@ -577,8 +577,10 @@ async def probe_edge_pop_header(
     provider: Optional[str] = None,
 ) -> Optional[tuple[str, str]]:
     """
-    Lightweight, zero-payload HTTP/HTTPS response-header check on port 80/443 Anycast/CDN endpoints.
-    Returns `(pop_code, source_description)` when the edge server explicitly reports its IATA PoP!
+    Lightweight, zero-payload response-header check on Anycast/CDN endpoints.
+    Privacy-hardened: NEVER sends cleartext HTTP port-80 probes or user Host headers for
+    encrypted TLS connections (443/8443). Returns `(pop_code, source_description)` when
+    the edge server explicitly reports its IATA PoP.
     """
     if port not in (80, 443, 8080, 8443):
         return None
@@ -586,6 +588,9 @@ async def probe_edge_pop_header(
     if not clean_ip:
         return None
     host_lit = f"[{clean_ip}]" if ":" in clean_ip else clean_ip
+    is_tls_port = port in (443, 8443)
+    scheme = "https" if is_tls_port else "http"
+    port_part = "" if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) else f":{port}"
 
     try:
         async with httpx.AsyncClient(
@@ -593,53 +598,47 @@ async def probe_edge_pop_header(
             timeout=2.2,
             follow_redirects=False,
         ) as client:
-            # Fast path for Cloudflare: /cdn-cgi/trace over HTTP works on almost every Cloudflare VIP
+            # Fast path for Cloudflare: query /cdn-cgi/trace over the observed scheme ONLY,
+            # using a neutral Host header so user domains are never transmitted needlessly.
             if provider == "Cloudflare":
-                for url in (
-                    f"http://{host_lit}/cdn-cgi/trace",
-                    f"https://{host_lit}:{port}/cdn-cgi/trace" if port != 80 else "",
-                ):
-                    if not url:
-                        continue
-                    try:
-                        resp = await client.get(
-                            url,
-                            headers={"Host": domain or "www.cloudflare.com", "User-Agent": "NetScope/1.0"},
-                        )
-                        hit = _extract_pop_from_headers(resp.headers, resp.text)
-                        if hit:
-                            return hit
-                    except Exception:
-                        continue
-
-            # Standard HEAD probe on the active port (plus HTTP port 80 fallback for Fastly Varnish)
-            schemes = [("https" if port in (443, 8443) else "http", port)]
-            if provider in ("Fastly", "AWS CloudFront", "Microsoft Edge") and port != 80:
-                schemes.append(("http", 80))
-
-            host_hdr = domain if (domain and "." in domain) else "netscope-edge-check.invalid"
-            for scheme, p in schemes:
-                port_part = "" if (scheme == "http" and p == 80) or (scheme == "https" and p == 443) else f":{p}"
-                url = f"{scheme}://{host_lit}{port_part}/"
+                url = f"{scheme}://{host_lit}{port_part}/cdn-cgi/trace"
                 try:
-                    resp = await client.head(
+                    resp = await client.get(
                         url,
-                        headers={"Host": host_hdr, "User-Agent": "NetScope/1.0"},
+                        headers={"Host": "www.cloudflare.com", "User-Agent": "NetScope/1.0"},
                     )
-                    hit = _extract_pop_from_headers(resp.headers)
+                    hit = _extract_pop_from_headers(resp.headers, resp.text)
                     if hit:
                         return hit
-                    # Fastly Varnish emits X-Served-By on unconfigured Host headers when customer VCL strips it
-                    if provider == "Fastly" and host_hdr != "netscope-edge-check.invalid":
-                        resp2 = await client.head(
-                            url,
-                            headers={"Host": "netscope-edge-check.invalid", "User-Agent": "NetScope/1.0"},
-                        )
-                        hit2 = _extract_pop_from_headers(resp2.headers)
-                        if hit2:
-                            return hit2
                 except Exception:
-                    continue
+                    pass
+
+            # Standard HEAD probe strictly on the observed port/scheme (NO HTTP/80 fallback for TLS!)
+            url = f"{scheme}://{host_lit}{port_part}/"
+            host_hdr = (
+                domain
+                if (is_tls_port and domain and "." in domain)
+                else "netscope-edge-check.invalid"
+            )
+            try:
+                resp = await client.head(
+                    url,
+                    headers={"Host": host_hdr, "User-Agent": "NetScope/1.0"},
+                )
+                hit = _extract_pop_from_headers(resp.headers)
+                if hit:
+                    return hit
+                # Fastly Varnish emits X-Served-By on unconfigured Host headers when customer VCL strips it
+                if provider == "Fastly" and host_hdr != "netscope-edge-check.invalid":
+                    resp2 = await client.head(
+                        url,
+                        headers={"Host": "netscope-edge-check.invalid", "User-Agent": "NetScope/1.0"},
+                    )
+                    hit2 = _extract_pop_from_headers(resp2.headers)
+                    if hit2:
+                        return hit2
+            except Exception:
+                pass
     except Exception:
         pass
     return None

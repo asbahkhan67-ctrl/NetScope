@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -75,11 +76,113 @@ def _normalize_cert_domain(raw: str) -> str:
     return d
 
 
+_OID_COMMON_NAME = b"\x55\x04\x03"      # 2.5.4.3
+_OID_SUBJECT_ALT_NAME = b"\x55\x1d\x11" # 2.5.29.17
+
+
+def _read_der_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    """Read one ASN.1 DER Tag-Length-Value tuple, returning (tag, value_bytes, next_offset)."""
+    n = len(data)
+    if offset >= n:
+        raise ValueError("Unexpected end of DER")
+    tag = data[offset]
+    pos = offset + 1
+    if pos >= n:
+        raise ValueError("Truncated DER length")
+    first_len = data[pos]
+    pos += 1
+    if first_len < 0x80:
+        length = first_len
+    else:
+        num_octets = first_len & 0x7F
+        if num_octets == 0 or num_octets > 4 or pos + num_octets > n:
+            raise ValueError("Unsupported DER length")
+        length = int.from_bytes(data[pos : pos + num_octets], "big")
+        pos += num_octets
+    end = pos + length
+    if end > n:
+        raise ValueError("Truncated DER value")
+    return tag, data[pos:end], end
+
+
+def _iter_der_children(seq_bytes: bytes) -> list[tuple[int, bytes]]:
+    out: list[tuple[int, bytes]] = []
+    pos = 0
+    n = len(seq_bytes)
+    while pos < n:
+        tag, val, pos = _read_der_tlv(seq_bytes, pos)
+        out.append((tag, val))
+    return out
+
+
+def parse_x509_der_domains(der: bytes) -> tuple[str, list[str]]:
+    """
+    Pure-Python in-memory ASN.1 DER extractor for X.509 subject commonName (OID 2.5.4.3)
+    and subjectAltName dNSName (OID 2.5.29.17, tag 0x82). Zero temp files, zero private CPython APIs.
+    """
+    cn = ""
+    sans: list[str] = []
+    try:
+        tag, cert_body, _ = _read_der_tlv(der, 0)
+        if tag != 0x30:
+            return ("", [])
+        cert_children = _iter_der_children(cert_body)
+        if not cert_children or cert_children[0][0] != 0x30:
+            return ("", [])
+        tbs_children = _iter_der_children(cert_children[0][1])
+
+        # tbsCertificate fields: optional [0] version (0xA0), serial, signature, issuer, validity, subject, spki, ... [3] extensions (0xA3)
+        idx = 1 if (tbs_children and tbs_children[0][0] == 0xA0) else 0
+        subject_idx = idx + 4  # serial(0), sig(1), issuer(2), validity(3), subject(4)
+        if subject_idx < len(tbs_children) and tbs_children[subject_idx][0] == 0x30:
+            for rdn_tag, rdn_val in _iter_der_children(tbs_children[subject_idx][1]):
+                if rdn_tag != 0x31:  # SET
+                    continue
+                for atv_tag, atv_val in _iter_der_children(rdn_val):
+                    if atv_tag != 0x30:
+                        continue
+                    parts = _iter_der_children(atv_val)
+                    if len(parts) >= 2 and parts[0][0] == 0x06 and parts[0][1] == _OID_COMMON_NAME:
+                        raw_cn = parts[1][1].decode("utf-8", errors="ignore")
+                        norm = _normalize_cert_domain(raw_cn)
+                        if norm and not cn:
+                            cn = norm
+
+        # Locate [3] extensions (tag 0xA3) -> SEQUENCE of Extension
+        for child_tag, child_val in tbs_children[subject_idx + 1 :]:
+            if child_tag != 0xA3:
+                continue
+            ext_outer = _iter_der_children(child_val)
+            if not ext_outer or ext_outer[0][0] != 0x30:
+                continue
+            for ext_tag, ext_val in _iter_der_children(ext_outer[0][1]):
+                if ext_tag != 0x30:
+                    continue
+                ext_parts = _iter_der_children(ext_val)
+                if not ext_parts or ext_parts[0][0] != 0x06 or ext_parts[0][1] != _OID_SUBJECT_ALT_NAME:
+                    continue
+                # Find the OCTET STRING (tag 0x04) holding GeneralNames SEQUENCE
+                for p_tag, p_val in ext_parts[1:]:
+                    if p_tag != 0x04:
+                        continue
+                    gn_tag, gn_val, _ = _read_der_tlv(p_val, 0)
+                    if gn_tag != 0x30:
+                        continue
+                    for name_tag, name_val in _iter_der_children(gn_val):
+                        if name_tag == 0x82:  # GeneralName.dNSName (IA5String)
+                            norm = _normalize_cert_domain(name_val.decode("ascii", errors="ignore"))
+                            if norm and norm not in sans:
+                                sans.append(norm)
+    except Exception:
+        return ("", [])
+    return (cn, sans)
+
+
 def extract_tls_peer_cert_domains(ip: str, port: int = 443, timeout: float = 1.6) -> tuple[str, list[str]]:
     """
     Perform a lightweight TLS handshake (no SNI, read-only peer cert) and return
     (primary_domain, san_domains) from the server's X.509 certificate.
-    Uses only Python stdlib (`ssl`) and never transmits user data.
+    Decodes DER purely in memory (zero temp files); falls back to ssl._test_decode_cert only if needed.
     """
     clean_ip = ip.split("%")[0].strip()
     fam = socket.AF_INET6 if ":" in clean_ip else socket.AF_INET
@@ -97,37 +200,38 @@ def extract_tls_peer_cert_domains(ip: str, port: int = 443, timeout: float = 1.6
     if not der:
         return ("", [])
 
-    pem = ssl.DER_cert_to_PEM_cert(der)
-    tmp_path = ""
-    info: dict = {}
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="ascii", suffix=".pem", delete=False) as tf:
-            tf.write(pem)
-            tmp_path = tf.name
-        decoder = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
-        if callable(decoder):
-            info = decoder(tmp_path) or {}
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    cn, sans = parse_x509_der_domains(der)
 
-    cn = ""
-    for rdn in info.get("subject", ()):
-        for k, v in rdn:
-            if k == "commonName" and isinstance(v, str):
-                cn = _normalize_cert_domain(v)
-                if cn:
-                    break
+    # Last-resort fallback if an unusual BER/X.509 encoding wasn't parsed in memory
+    if not cn and not sans:
+        pem = ssl.DER_cert_to_PEM_cert(der)
+        tmp_path = ""
+        info: dict = {}
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="ascii", suffix=".pem", delete=False) as tf:
+                tf.write(pem)
+                tmp_path = tf.name
+            decoder = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
+            if callable(decoder):
+                info = decoder(tmp_path) or {}
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
-    sans: list[str] = []
-    for k, v in info.get("subjectAltName", ()):
-        if k == "DNS" and isinstance(v, str):
-            norm = _normalize_cert_domain(v)
-            if norm and norm not in sans:
-                sans.append(norm)
+        for rdn in info.get("subject", ()):
+            for k, v in rdn:
+                if k == "commonName" and isinstance(v, str):
+                    cn = _normalize_cert_domain(v)
+                    if cn:
+                        break
+        for k, v in info.get("subjectAltName", ()):
+            if k == "DNS" and isinstance(v, str):
+                norm = _normalize_cert_domain(v)
+                if norm and norm not in sans:
+                    sans.append(norm)
 
     primary = cn if cn else (sans[0] if sans else "")
     if not primary:
@@ -167,7 +271,11 @@ class DnsFallbackResolver:
         self._platform = get_platform_name()
 
     def harvest_windows_dns_cache(self) -> int:
-        """Read `ipconfig /displaydns` when permitted; back off cleanly if elevation is required."""
+        """
+        Read Windows DNS client cache using locale-independent PowerShell `Get-DnsClientCache`
+        (integer record types 1=A, 28=AAAA, 5=CNAME work on every Windows display language!),
+        falling back to `ipconfig /displaydns` only if PowerShell is unavailable.
+        """
         if self._platform != "windows" or self._os_cache_blocked:
             return 0
         now = time.time()
@@ -175,6 +283,71 @@ class DnsFallbackResolver:
             return 0
         self._last_os_harvest = now
 
+        # 1. Locale-independent structured PowerShell query (works identically in EN/DE/FR/ES/TR/ZH/etc.)
+        try:
+            ps_proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-DnsClientCache | Select-Object Entry,Name,Type,Data | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if ps_proc.returncode == 0 and ps_proc.stdout.strip():
+                parsed = json.loads(ps_proc.stdout.strip())
+                rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+                added = 0
+                cname_roots: dict[str, str] = {}
+                cnames_for: dict[str, list[str]] = {}
+                # First pass: map CNAME (Type 5) aliases
+                for row in rows:
+                    rtype = int(row.get("Type") or 0)
+                    if rtype == 5:
+                        entry = str(row.get("Entry") or row.get("Name") or "").strip().lower().rstrip(".")
+                        target = str(row.get("Data") or "").strip().lower().rstrip(".")
+                        if entry and target and entry != target:
+                            cname_roots.setdefault(target, entry)
+                            cnames_for.setdefault(entry, []).append(target)
+                # Second pass: map A (Type 1) and AAAA (Type 28) records
+                for row in rows:
+                    rtype = int(row.get("Type") or 0)
+                    if rtype not in (1, 28):
+                        continue
+                    ip_val = str(row.get("Data") or "").strip()
+                    name = str(row.get("Entry") or row.get("Name") or "").strip().lower().rstrip(".")
+                    if not ip_val or not name or is_local_or_private(ip_val) or is_local_ipv6_lan(ip_val):
+                        continue
+                    try:
+                        norm_ip = ipaddress.ip_address(ip_val.split("%")[0]).compressed
+                    except ValueError:
+                        continue
+                    primary = cname_roots.get(name, name)
+                    chain = list(cnames_for.get(primary, []))
+                    if name != primary and name not in chain:
+                        chain.append(name)
+                    prev = self._cache.get(norm_ip)
+                    self._cache[norm_ip] = CachedDomain(
+                        domain=primary,
+                        cname_chain=chain[:6],
+                        source="os_cache",
+                        raw_ptr=prev.raw_ptr if prev else "",
+                        updated_at=now,
+                    )
+                    added += 1
+                return added
+            err_text = ((ps_proc.stdout or "") + "\n" + (ps_proc.stderr or "")).lower()
+            if "access is denied" in err_text or "requires elevation" in err_text:
+                self._os_cache_blocked = True
+                return 0
+        except Exception:
+            pass
+
+        # 2. Fallback: `ipconfig /displaydns`
         try:
             proc = subprocess.run(
                 ["ipconfig", "/displaydns"],
@@ -362,3 +535,20 @@ class DnsFallbackResolver:
 
     def lookup(self, ip: str) -> Optional[CachedDomain]:
         return self._cache.get(ip)
+
+    def prune(self, now: float, ttl_sec: float = 1800.0, max_entries: int = 4096) -> None:
+        """Bound in-memory DNS/PTR/TLS cert caches and negative-lookup tables."""
+        cutoff = now - ttl_sec
+        for k in [k for k, v in self._cache.items() if v.updated_at < cutoff]:
+            self._cache.pop(k, None)
+        if len(self._cache) > max_entries:
+            ordered = sorted(self._cache.items(), key=lambda kv: kv[1].updated_at)
+            for k, _ in ordered[: len(self._cache) - max_entries]:
+                self._cache.pop(k, None)
+        for neg_map in (self._failed_rdns, self._failed_tls):
+            for k in [k for k, ts in neg_map.items() if ts < cutoff]:
+                neg_map.pop(k, None)
+            if len(neg_map) > max_entries:
+                ordered = sorted(neg_map.items(), key=lambda kv: kv[1])
+                for k, _ in ordered[: len(neg_map) - max_entries]:
+                    neg_map.pop(k, None)

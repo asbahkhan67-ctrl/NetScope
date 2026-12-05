@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -17,6 +18,7 @@ from backend.models import ConnectionFlow, HomeLocation, SessionRecord, Tracerou
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
@@ -24,6 +26,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     started_at REAL NOT NULL,
     ended_at REAL,
     home_city TEXT NOT NULL,
+    home_country TEXT DEFAULT '',
+    home_country_code TEXT DEFAULT 'XX',
     home_lat REAL NOT NULL,
     home_lng REAL NOT NULL,
     total_flows INTEGER DEFAULT 0,
@@ -65,18 +69,30 @@ class NetScopeDatabase:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
         self._conn: Optional[aiosqlite.Connection] = None
+        self._write_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA foreign_keys = ON;")
         await self._conn.executescript(SCHEMA_SQL)
+        # Seamlessly migrate existing databases created prior to home_country columns
+        for col_sql in (
+            "ALTER TABLE sessions ADD COLUMN home_country TEXT DEFAULT ''",
+            "ALTER TABLE sessions ADD COLUMN home_country_code TEXT DEFAULT 'XX'",
+        ):
+            try:
+                await self._conn.execute(col_sql)
+            except Exception:
+                pass
         await self._conn.commit()
 
     async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+        async with self._write_lock:
+            if self._conn is not None:
+                await self._conn.close()
+                self._conn = None
 
     async def create_session(
         self,
@@ -88,19 +104,32 @@ class NetScopeDatabase:
         assert self._conn is not None
         sid = f"sess-{uuid.uuid4().hex[:10]}"
         ts = started_at or time.time()
-        await self._conn.execute(
-            """
-            INSERT INTO sessions (id, name, started_at, home_city, home_lat, home_lng, is_demo)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (sid, name, ts, home.city, home.lat, home.lng, 1 if is_demo else 0),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            await self._conn.execute(
+                """
+                INSERT INTO sessions (id, name, started_at, home_city, home_country, home_country_code, home_lat, home_lng, is_demo)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    name,
+                    ts,
+                    home.city,
+                    home.country or "",
+                    (home.country_code or "XX").upper(),
+                    home.lat,
+                    home.lng,
+                    1 if is_demo else 0,
+                ),
+            )
+            await self._conn.commit()
         return SessionRecord(
             id=sid,
             name=name,
             started_at=ts,
             home_city=home.city,
+            home_country=home.country or "",
+            home_country_code=(home.country_code or "XX").upper(),
             home_lat=home.lat,
             home_lng=home.lng,
             is_demo=is_demo,
@@ -118,34 +147,36 @@ class NetScopeDatabase:
         tracker_cnt = sum(1 for f in flows if f.category == "tracker")
         flow_cnt = len(flows)
 
-        await self._conn.execute(
-            """
-            INSERT INTO snapshots (session_id, timestamp, flows_json, tracker_count, flow_count)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (session_id, ts, serialized, tracker_cnt, flow_cnt),
-        )
-        await self._conn.execute(
-            """
-            UPDATE sessions
-            SET ended_at = ?,
-                event_count = event_count + 1,
-                total_flows = MAX(total_flows, ?),
-                tracker_hits = MAX(tracker_hits, ?)
-            WHERE id = ?
-            """,
-            (ts, flow_cnt, tracker_cnt, session_id),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            await self._conn.execute(
+                """
+                INSERT INTO snapshots (session_id, timestamp, flows_json, tracker_count, flow_count)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_id, ts, serialized, tracker_cnt, flow_cnt),
+            )
+            await self._conn.execute(
+                """
+                UPDATE sessions
+                SET ended_at = ?,
+                    event_count = event_count + 1,
+                    total_flows = MAX(total_flows, ?),
+                    tracker_hits = MAX(tracker_hits, ?)
+                WHERE id = ?
+                """,
+                (ts, flow_cnt, tracker_cnt, session_id),
+            )
+            await self._conn.commit()
 
     async def finish_session(self, session_id: str) -> Optional[SessionRecord]:
         assert self._conn is not None
         now = time.time()
-        await self._conn.execute(
-            "UPDATE sessions SET ended_at = COALESCE(ended_at, ?) WHERE id = ?",
-            (now, session_id),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            await self._conn.execute(
+                "UPDATE sessions SET ended_at = COALESCE(ended_at, ?) WHERE id = ?",
+                (now, session_id),
+            )
+            await self._conn.commit()
         return await self.get_session(session_id)
 
     async def list_sessions(self) -> list[SessionRecord]:
@@ -159,6 +190,7 @@ class NetScopeDatabase:
             ended = r["ended_at"]
             started = r["started_at"]
             dur = max(0.0, (ended - started)) if ended else 0.0
+            keys = set(r.keys())
             results.append(
                 SessionRecord(
                     id=r["id"],
@@ -167,6 +199,8 @@ class NetScopeDatabase:
                     ended_at=ended,
                     duration_sec=round(dur, 1),
                     home_city=r["home_city"],
+                    home_country=(r["home_country"] or "") if "home_country" in keys else "",
+                    home_country_code=(r["home_country_code"] or "XX") if "home_country_code" in keys else "XX",
                     home_lat=r["home_lat"],
                     home_lng=r["home_lng"],
                     total_flows=r["total_flows"] or 0,
@@ -186,6 +220,7 @@ class NetScopeDatabase:
         ended = r["ended_at"]
         started = r["started_at"]
         dur = max(0.0, (ended - started)) if ended else 0.0
+        keys = set(r.keys())
         return SessionRecord(
             id=r["id"],
             name=r["name"],
@@ -193,6 +228,8 @@ class NetScopeDatabase:
             ended_at=ended,
             duration_sec=round(dur, 1),
             home_city=r["home_city"],
+            home_country=(r["home_country"] or "") if "home_country" in keys else "",
+            home_country_code=(r["home_country_code"] or "XX") if "home_country_code" in keys else "XX",
             home_lat=r["home_lat"],
             home_lng=r["home_lng"],
             total_flows=r["total_flows"] or 0,
@@ -237,34 +274,37 @@ class NetScopeDatabase:
 
     async def delete_session(self, session_id: str) -> bool:
         assert self._conn is not None
-        await self._conn.execute("DELETE FROM snapshots WHERE session_id = ?", (session_id,))
-        cur = await self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        await self._conn.commit()
-        return cur.rowcount > 0
+        async with self._write_lock:
+            await self._conn.execute("DELETE FROM traceroutes WHERE session_id = ?", (session_id,))
+            await self._conn.execute("DELETE FROM snapshots WHERE session_id = ?", (session_id,))
+            cur = await self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            await self._conn.commit()
+            return cur.rowcount > 0
 
     async def save_traceroute(
         self, trace: TracerouteResult, session_id: Optional[str] = None
     ) -> None:
         assert self._conn is not None
-        await self._conn.execute(
-            """
-            INSERT OR REPLACE INTO traceroutes
-            (id, session_id, target_ip, target_domain, app_name, started_at, completed_at, engine, hops_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                trace.id,
-                session_id,
-                trace.target_ip,
-                trace.target_domain,
-                trace.app_name,
-                trace.started_at,
-                trace.completed_at,
-                trace.engine,
-                json.dumps([h.model_dump() for h in trace.hops]),
-            ),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            await self._conn.execute(
+                """
+                INSERT OR REPLACE INTO traceroutes
+                (id, session_id, target_ip, target_domain, app_name, started_at, completed_at, engine, hops_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trace.id,
+                    session_id,
+                    trace.target_ip,
+                    trace.target_domain,
+                    trace.app_name,
+                    trace.started_at,
+                    trace.completed_at,
+                    trace.engine,
+                    json.dumps([h.model_dump() for h in trace.hops]),
+                ),
+            )
+            await self._conn.commit()
 
     async def has_demo_session(self) -> bool:
         assert self._conn is not None

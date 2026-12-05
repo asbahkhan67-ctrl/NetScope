@@ -196,6 +196,8 @@ class SessionRecord(BaseModel):
     ended_at: Optional[float] = None
     duration_sec: float = 0.0
     home_city: str = "Mianwali"
+    home_country: str = ""
+    home_country_code: str = "XX"
     home_lat: float = 32.5839
     home_lng: float = 71.5370
     total_flows: int = 0
@@ -228,5 +230,6 @@ class EngineStatus(BaseModel):
     recording_session_id: Optional[str] = None
     recording_started_at: Optional[float] = None
     demo_mode: bool = False
+    passive_mode: bool = False
     lan_skipped_count: int = 0
     udp_sockets_hidden: int = 0

@@ -6,7 +6,12 @@ import { MapControls } from './components/MapControls';
 import { TimelineBar } from './components/TimelineBar';
 import { TopHudBar } from './components/TopHudBar';
 import { useNetScope } from './hooks/useNetScope';
-import { cableRouteKey, useCableRoutes, useSatelliteRoutes } from './hooks/useCableRoutes';
+import {
+  cableRouteKey,
+  satelliteRouteKey,
+  useCableRoutes,
+  useSatelliteRoutes,
+} from './hooks/useCableRoutes';
 import { useSatellites } from './hooks/useSatellites';
 import type {
   AppCategoryType,
@@ -170,7 +175,7 @@ export default function App() {
 
   const selectedSatRoute = useMemo(() => {
     if (!selectedFlow) return null;
-    return satelliteRoutes.get(cableRouteKey(ns.home, selectedFlow)) ?? null;
+    return satelliteRoutes.get(satelliteRouteKey(ns.home, selectedFlow)) ?? null;
   }, [selectedFlow, satelliteRoutes, ns.home]);
 
   const trackerCount = useMemo(
@@ -488,6 +493,7 @@ export default function App() {
         onDetectDeviceLocation={handleDetectDeviceLocation}
         onRetryFullCapture={ns.retryFullCapture}
         onElevateCapture={ns.elevateCapture}
+        onTogglePassiveMode={ns.togglePassiveMode}
         onStartPickOnGlobe={() => setPickingHome(true)}
       />
     </main>
