@@ -11,22 +11,20 @@
 ---
 
 ## What It Does
-- **Zoom Earth-Style 3D Globe:** Smoothly zoom from space down to street level with **Satellite Hybrid**, **Night Earth** (NASA Black Marble city lights), and **Daylight Atlas** views — no map API keys needed.
-- **4 Routing Views:** Switch anytime between **Subsea Cables** (735 real TeleGeography undersea cables), **LEO Satellite** (100+ live orbiting satellites including ISS, Starlink, OneWeb, GEO & GPS), **Direct Arcs**, or **Both**.
-- **Physical Ground Stations:** Clickable markers for **Submarine Cable Landing Stations (CLS)**, **Internet Exchanges (IXPs)**, and **Satellite Teleports** showing which live apps are passing through each station.
-- **Categorized Apps & Hide Filters:** Groups connections cleanly under **Games, Browsers, Communication, Media, Developer, and System**, with per-app and per-category Hide/Show and Solo toggles.
-- **Trackers, Privacy Score & Replay:** Flags 3,594+ Disconnect.me trackers in red, grades apps and websites (`A+` to `F`), runs live **Click-to-Traceroute** hop-by-hop on the globe, and records sessions to SQLite for video-style replay.
-- **Flexible Origin Location:** Auto-detects your location from your internet connection, lets you search any city worldwide, or right-click anywhere on Earth to set your pin.
-- **100% Local & Private:** Reads only basic connection headers (IP, port, protocol, DNS/TLS SNI hostname). Never reads private messages, passwords, or files.
+- **Live Day & Night 3D Globe:** Real-time sunlit daylight, golden twilight line, and NASA Black Marble night city lights — plus **Satellite Hybrid**, **Night Earth**, and **Daylight Atlas** layers with zero map API keys.
+- **Live Auto Physical Routing:** Detects whether each live connection uses **Land Fiber**, **Subsea Cables** (735 TeleGeography cables matched to carrier networks and measured hops), or **Satellite** — plus comparison views for **Subsea**, **LEO Sat (Sim)** (100+ live CelesTrak satellites), and **Direct Arcs**.
+- **Clean Focus Mode & Service Labels:** Defaults to **Main** (Browsers, Games, ChatGPT/Communication, Media) with badges like `ChatGPT`, `YouTube`, `GitHub`, and `League of Legends` so background OS traffic doesn't crowd the globe unless you switch to **Active** or **All**.
+- **Zero-Driver Live UDP Capture (Optional):** Starts safely as a normal non-Admin app; includes a 1-click optional **Unlock Live UDP** mode using built-in **Windows Kernel ETW** (no Npcap needed) or **Linux `AF_PACKET`** (or `setcap`) for live UDP games and YouTube QUIC.
+- **Trackers, Privacy Score & Replay:** Flags 3,594+ Disconnect.me trackers in red, grades apps and websites (`A+` to `F`), runs **Click-to-Traceroute** hop-by-hop on the globe, and records sessions to SQLite for replay.
+- **100% Local & Private:** Reads only connection headers/metadata (IP, port, protocol, DNS/TLS SNI hostname). Never reads private messages, passwords, or files.
 
 ---
 
-## Real-World Problems Solved So Far
-- **Stale GeoIP & Anycast Misrouting (e.g., Middle East servers showing Canada/US):** Added real-time TCP + ICMP RTT probes checked against actual submarine fiber speed-of-light limits, carrier DNS/IATA region parsing, Anycast edge mapping, and automatic background penultimate-hop verification for every application.
-- **Unrealistic Straight-Line Ocean Arcs:** Built a Dijkstra shortest-path router directly over TeleGeography's submarine cable graph (welded across undersea branching units and the Pacific antimeridian) so traffic routes through real coastal landing stations and ocean cables.
-- **Hidden Website Names Under Browser DoH:** Combined passive DNS inspection with zero-decryption **TLS ClientHello SNI** parsing and OS DNS cache / reverse-DNS fallbacks.
-- **Cluttered Connections & Local Router Noise:** Added automatic app categorization (including game install-path detection), Hide/Show visibility controls, and RFC 6598 CGNAT + local IPv6 `/64` Wi-Fi router filtering.
-- **API-Gated Maps & Smooth Delivery:** Replaced watermarked map layers with free NASA VIIRS Black Marble + Esri imagery, fixed MapLibre v6 WebGL worker loading, and added a one-command standalone Windows `.exe` builder.
+## Real-World Problems Solved
+- **Stale GeoIP & Anycast Misrouting:** Combines live CDN edge PoP headers (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`), multi-sample minimum RTT probes against optical fiber speed-of-light limits, carrier DNS/IATA parsing, and sub-second parallel background hop tracing.
+- **Unrealistic Straight-Line Ocean Arcs:** Routes over TeleGeography's welded submarine cable graph using Dijkstra shortest-path anchored to measured transit hops and carrier ASNs.
+- **Hidden Domains Under Browser DoH:** Combines live DNS/TLS ClientHello SNI, OS DNS cache, and unprivileged TLS server certificate SAN/CN inspection.
+- **Windows UDP Visibility Without Third-Party Drivers:** Built a native metadata-only `Microsoft-Windows-Kernel-Network` + `DNS-Client` ETW engine (and matching pure-Python Linux `AF_PACKET` parser) so users don't have to install Npcap.
 
 ---
 
@@ -34,28 +32,97 @@
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Backend & API** | Python 3.12, FastAPI, Uvicorn, WebSockets, Pydantic |
-| **Network Capture & Tracing** | `psutil`, Scapy (Npcap / libpcap), OS DNS Cache, Dual TCP/ICMP RTT & Streaming Traceroute |
-| **Offline Data & Routing** | DB-IP Lite City & ASN (`.mmdb`), Disconnect.me Tracker List, TeleGeography Submarine Cables, CelesTrak Live Orbits, Custom Dijkstra Subsea Graph |
-| **Frontend & 3D Globe** | React 19, TypeScript, Vite, Tailwind CSS, MapLibre GL JS v6 (3D Globe Projection) |
+| **Backend & API** | Python 3.10+, FastAPI, Uvicorn, WebSockets, Pydantic |
+| **Network Capture & Tracing** | `psutil`, Native Windows ETW / Linux `AF_PACKET`, Optional Scapy, Parallel ICMP/TCP RTT & Traceroute |
+| **Offline Data & Routing** | DB-IP Lite City & ASN (`.mmdb`), Disconnect.me Trackers, TeleGeography Submarine Cables, CelesTrak Live Orbits, Custom Dijkstra Subsea Router |
+| **Frontend & 3D Globe** | React 19, TypeScript, Vite, Tailwind CSS, MapLibre GL JS v6 (3D Globe + Live Solar Composite) |
 | **Storage & Desktop App** | SQLite (WAL mode via `aiosqlite`), `pywebview`, PyInstaller |
 
 ---
 
 ## Quick Start
 
-```bash
-# 1. Install Python dependencies & download offline datasets (GeoIP, Trackers, Cables)
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt      # Linux: .venv/bin/python
-.venv/Scripts/python scripts/fetch_assets.py
+**Prerequisites:** [Python 3.10+](https://www.python.org/downloads/) and [Node.js 18+](https://nodejs.org/)
 
-# 2. Build the frontend
-cd frontend && npm install && npm run build && cd ..
+### Option A — One-Command Setup & Run (Recommended)
 
-# 3. Run NetScope (native desktop window, or add --browser)
-.venv/Scripts/python scripts/run_netscope.py
+First clone the repository and enter the folder:
+
+```powershell
+git clone https://github.com/asbahkhan67-ctrl/NetScope.git
+cd NetScope
 ```
 
-- **Build Standalone Windows `.exe`:** Run `.venv\Scripts\python.exe scripts\build_exe.py` to generate `NetScope.exe`.
-- **Optional Full Packet Capture:** NetScope works out of the box in Standard Mode. To enable live Scapy DNS/TLS-SNI sniffing and unconnected UDP game match-server capture on Windows, install free [Npcap](https://npcap.com/#download) with *WinPcap API-compatible Mode* checked.
+- **Windows** (PowerShell, CMD, or double-click the file):
+  ```powershell
+  .\start_netscope.bat
+  ```
+- **Linux**:
+  ```bash
+  chmod +x start_netscope.sh
+  ./start_netscope.sh
+  ```
+
+The launcher automatically creates `.venv`, installs Python packages, downloads offline datasets (`data/`), builds the frontend UI, and opens NetScope. Pass `--browser` to open in your web browser instead of the desktop window.
+
+---
+
+### Option B — Manual Step-by-Step Setup
+
+#### Windows (PowerShell or CMD)
+
+Run one line at a time from inside the `NetScope` folder (do not chain with `&&` in Windows PowerShell 5.1):
+
+```powershell
+git clone https://github.com/asbahkhan67-ctrl/NetScope.git
+cd NetScope
+
+# 1. Create Python venv, install dependencies & download offline datasets
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\fetch_assets.py
+
+# 2. Install & build the frontend (runs from repo root — no cd needed)
+npm --prefix frontend install
+npm --prefix frontend run build
+
+# 3. Launch NetScope (add --browser to open in your web browser)
+.\.venv\Scripts\python.exe scripts\run_netscope.py
+```
+
+#### Linux (bash / zsh)
+
+```bash
+git clone https://github.com/asbahkhan67-ctrl/NetScope.git
+cd NetScope
+
+# 1. Create Python venv, install dependencies & download offline datasets
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/fetch_assets.py
+
+# 2. Install & build the frontend
+npm --prefix frontend install
+npm --prefix frontend run build
+
+# 3. Launch NetScope (add --browser to open in your web browser)
+.venv/bin/python scripts/run_netscope.py
+```
+
+---
+
+## Optional Extras
+
+- **Live UDP Games & YouTube QUIC (No Npcap Needed):** Click the **`UDP`** chip (or Settings gear) inside NetScope and choose **Unlock Live UDP** (uses built-in Windows Kernel ETW or Linux `pkexec`). On Linux, you can also grant permanent non-root capture once:
+  ```bash
+  sudo setcap cap_net_raw,cap_net_admin=eip "$(readlink -f .venv/bin/python)"
+  ```
+- **Build Standalone Windows `NetScope.exe`:**
+  ```powershell
+  .\.venv\Scripts\python.exe -m pip install pyinstaller
+  .\.venv\Scripts\python.exe scripts\build_exe.py
+  ```
+- **Run Automated Verification Suite:**
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\test_routing_and_intelligence.py
+  ```
