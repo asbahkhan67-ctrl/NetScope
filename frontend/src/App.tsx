@@ -21,6 +21,7 @@ import type {
   FocusMode,
   GroundStation,
   ProjectionMode,
+  ProtocolFilter,
   RouteMode,
   SelectedCable,
   TracerouteHop,
@@ -55,8 +56,9 @@ export default function App() {
   const satellites = useSatellites(ns.home, satEnabled);
   const satelliteRoutes = useSatelliteRoutes(ns.home, ns.flows, routeMode === 'satellite');
 
-  // Filters + per-app / per-category visibility controls
+  // Filters + per-app / per-category / protocol visibility controls
   const [searchQuery, setSearchQuery] = useState('');
+  const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<CategoryType | 'all'>('all');
   const [appFilter, setAppFilter] = useState('');
   const [countryFilter, setCountryFilter] = useState('');
@@ -81,28 +83,48 @@ export default function App() {
     ).sort();
   }, [ns.flows]);
 
-  // Flows matching search/category/app/country filters
-  const filteredFlows = useMemo(() => {
+  // Flows matching search/category/app/country filters (before protocol split so counts stay live)
+  const baseFilteredFlows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return ns.flows.filter((f) => {
       if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
       if (appFilter && f.app_name !== appFilter) return false;
       if (countryFilter && f.country !== countryFilter) return false;
       if (q) {
-        const hay = `${f.app_name} ${f.service_name || ''} ${f.app_category || ''} ${f.connection_role || ''} ${f.domain} ${f.remote_ip} ${f.city} ${f.country} ${f.org_name} ${f.tracker_owner} ${f.app_protocol}`.toLowerCase();
+        const hay = `${f.app_name} ${f.service_name || ''} ${f.app_category || ''} ${f.connection_role || ''} ${f.domain} ${f.remote_ip} ${f.city} ${f.country} ${f.org_name} ${f.tracker_owner} ${f.app_protocol} ${f.protocol}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [ns.flows, searchQuery, categoryFilter, appFilter, countryFilter]);
 
-  // Apply Focus Mode ("main" declutters Windows/background apps; "active" shows live byte transfers only)
-  // Searching or selecting a specific app automatically bypasses Main hiding so you always find what you search for.
+  const tcpCount = useMemo(
+    () => baseFilteredFlows.filter((f) => f.protocol === 'TCP').length,
+    [baseFilteredFlows],
+  );
+  const udpCount = useMemo(
+    () => baseFilteredFlows.filter((f) => f.protocol === 'UDP').length,
+    [baseFilteredFlows],
+  );
+
+  // Apply protocol filter (All | TCP | UDP)
+  const filteredFlows = useMemo(() => {
+    if (protocolFilter === 'all') return baseFilteredFlows;
+    return baseFilteredFlows.filter((f) => f.protocol === protocolFilter);
+  }, [baseFilteredFlows, protocolFilter]);
+
+  // Apply Focus Mode ("main" declutters Windows/background apps; "active" retains flows active within last 10s so bursty UDP never flashes!)
   const focusFilteredFlows = useMemo(() => {
-    if (focusMode === 'all' || searchQuery.trim() || appFilter) return filteredFlows;
+    if (focusMode === 'all' || searchQuery.trim() || appFilter || protocolFilter === 'UDP') {
+      return filteredFlows;
+    }
     if (focusMode === 'active') {
+      const nowSec = Date.now() / 1000;
       return filteredFlows.filter(
-        (f) => (f.bps_in || 0) + (f.bps_out || 0) > 40 || f.flow_id === selectedFlowId,
+        (f) =>
+          (f.bps_in || 0) + (f.bps_out || 0) > 40 ||
+          (f.last_activity_at !== undefined && nowSec - f.last_activity_at <= 10.0) ||
+          f.flow_id === selectedFlowId,
       );
     }
     // focusMode === 'main': show Browsers (ChatGPT, YouTube tabs), Games, Communication (ChatGPT/Discord/WhatsApp), Media
@@ -110,7 +132,7 @@ export default function App() {
       (f) =>
         MAIN_APP_CATEGORIES.has(f.app_category || 'Other') || f.flow_id === selectedFlowId,
     );
-  }, [filteredFlows, focusMode, searchQuery, appFilter, selectedFlowId]);
+  }, [filteredFlows, focusMode, searchQuery, appFilter, protocolFilter, selectedFlowId]);
 
   const focusHiddenCount = Math.max(0, filteredFlows.length - focusFilteredFlows.length);
 
@@ -259,6 +281,14 @@ export default function App() {
     [ns],
   );
 
+  const handleProtocolFilterChange = useCallback((next: ProtocolFilter) => {
+    setProtocolFilter(next);
+    if (next === 'UDP') {
+      setDrawerTab('flows');
+      setDrawerOpen(true);
+    }
+  }, []);
+
   const handleSaveHome = useCallback(
     async (payload: {
       city: string;
@@ -268,6 +298,8 @@ export default function App() {
       lng: number;
       auto_detect: boolean;
       detected_method?: string;
+      accuracy_m?: number | null;
+      location_source?: string;
     }) => {
       await ns.updateHomeLocation(payload);
       globeRef.current?.flyTo(payload.lng, payload.lat, 2.8, 14);
@@ -349,6 +381,9 @@ export default function App() {
         trackerCount={trackerCount}
         appCount={availableApps.length}
         searchQuery={searchQuery}
+        protocolFilter={protocolFilter}
+        tcpCount={tcpCount}
+        udpCount={udpCount}
         categoryFilter={categoryFilter}
         appFilter={appFilter}
         countryFilter={countryFilter}
@@ -357,6 +392,7 @@ export default function App() {
         drawerOpen={drawerOpen}
         onFocusModeChange={setFocusMode}
         onSearchChange={setSearchQuery}
+        onProtocolFilterChange={handleProtocolFilterChange}
         onCategoryChange={setCategoryFilter}
         onAppFilterChange={setAppFilter}
         onCountryFilterChange={setCountryFilter}
@@ -394,6 +430,10 @@ export default function App() {
         visibleFlowCount={visibleGlobeFlows.length}
         focusMode={focusMode}
         focusHiddenCount={focusHiddenCount}
+        protocolFilter={protocolFilter}
+        tcpCount={tcpCount}
+        udpCount={udpCount}
+        udpRecentEvents={ns.udpRecentEvents}
         status={ns.status}
         selectedFlow={selectedFlow}
         selectedCableRoute={selectedCableRoute}
@@ -422,6 +462,11 @@ export default function App() {
         onToggleHideCategory={handleToggleHideCategory}
         onShowAllHidden={handleShowAllHidden}
         onFocusModeChange={setFocusMode}
+        onProtocolFilterChange={handleProtocolFilterChange}
+        onElevateCapture={() => {
+          void ns.elevateCapture();
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
 
       {/* Bottom-Left Ground Station Card, Path Mode Switcher & Legend + Bottom-Right Zoom Earth Map Controls */}
@@ -491,6 +536,11 @@ export default function App() {
         onSaveHome={handleSaveHome}
         onAutoDetectHome={handleAutoDetectHome}
         onDetectDeviceLocation={handleDetectDeviceLocation}
+        onSaveGoogleGeoKey={ns.saveGoogleGeoKey}
+        onOpenOsLocationSettings={ns.openOsLocationSettings}
+        onStartPhoneSync={ns.startPhoneSync}
+        onPollPhoneSync={ns.pollPhoneSync}
+        onStopPhoneSync={ns.stopPhoneSync}
         onRetryFullCapture={ns.retryFullCapture}
         onElevateCapture={ns.elevateCapture}
         onTogglePassiveMode={ns.togglePassiveMode}

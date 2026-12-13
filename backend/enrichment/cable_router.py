@@ -325,6 +325,7 @@ class SubmarineCableRouter:
             "carrier_matched": False,
             "matched_carriers": [],
             "hop_anchored": False,
+            "route_fidelity": "direct_geoip",
         }
 
         if not self.ready or direct_km < 120.0:
@@ -501,6 +502,7 @@ class SubmarineCableRouter:
             "carrier_matched": bool(matched_carriers),
             "matched_carriers": matched_carriers[:4],
             "hop_anchored": False,
+            "route_fidelity": "estimated_cable",
         }
 
     def compute_hop_anchored_route(
@@ -607,4 +609,5 @@ class SubmarineCableRouter:
             "carrier_matched": bool(all_carriers),
             "matched_carriers": all_carriers[:4],
             "hop_anchored": True,
+            "route_fidelity": "hop_anchored_cable" if any_subsea else "measured_hops",
         }

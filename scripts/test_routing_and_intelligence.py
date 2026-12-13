@@ -245,15 +245,21 @@ def test_anycast_rdns_and_physics() -> None:
         assert parsed is not None, f"Failed to parse rDNS {host}"
         assert parsed[0] == exp_code and parsed[1] == exp_city and parsed[3] == exp_cc, f"Mismatch for {host}: {parsed}"
 
-    # 2d. Speed-of-Light RTT Physics check on non-anycast IP with impossible latency
+    # 2d. Speed-of-Light RTT Physics check on unknown non-anycast ASN with impossible latency
+    #     Honesty contract: NEVER fabricate a city from CLOUDFLARE_POPS for an unknown ASN — flag `rtt_mismatch`!
     fake_far_geo = {
         "city": "Toronto", "country": "Canada", "country_code": "CA",
         "lat": 43.6532, "lng": -79.3832, "asn": 12345, "org": "Some Game Host",
     }
     res_fast = resolve_intelligent_location("203.0.113.10", fake_far_geo, home_pk, rtt_ms=42.0)
-    assert res_fast["geo_corrected"] and res_fast["country_code"] != "CA", f"Physics failed to catch 42ms Toronto: {res_fast}"
+    assert res_fast["geo_confidence"] == "rtt_mismatch" and not res_fast["geo_corrected"], (
+        f"Unknown ASN 42ms Toronto should honestly report rtt_mismatch: {res_fast}"
+    )
+    assert "fiber limit" in res_fast["geo_note"].lower(), f"Missing explanation in rtt_mismatch note: {res_fast}"
     res_real = resolve_intelligent_location("203.0.113.10", fake_far_geo, home_pk, rtt_ms=225.0)
-    assert not res_real["geo_corrected"] and res_real["country_code"] == "CA", f"Physics falsely overrode 225ms Toronto: {res_real}"
+    assert not res_real["geo_corrected"] and res_real["country_code"] == "CA" and res_real["geo_confidence"] == "geoip", (
+        f"Physics falsely overrode 225ms Toronto: {res_real}"
+    )
 
     # 2f. Live Edge Header PoP Verification, High-RTT Cloudflare Guard, Unicast Akamai & Subsea Fiber Matching
     cable_router = SubmarineCableRouter()

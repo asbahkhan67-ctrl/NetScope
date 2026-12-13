@@ -392,6 +392,49 @@ _ANYCAST_CIDRS: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str]] 
     (ipaddress.ip_network("149.112.112.0/24"), "Quad9"),
 ]
 
+# Major Internet Exchange Point (IXP) peering LAN prefixes -> ground-truth physical exchange city!
+# Format: (IPNetwork, IXP Name, City, Country, CountryCode, Lat, Lng)
+_IXP_PREFIXES: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str, str, str, str, float, float]] = [
+    (ipaddress.ip_network("80.81.192.0/21"), "DE-CIX Frankfurt", "Frankfurt", "Germany", "DE", 50.1109, 8.6821),
+    (ipaddress.ip_network("2001:7f8::/48"), "DE-CIX Frankfurt", "Frankfurt", "Germany", "DE", 50.1109, 8.6821),
+    (ipaddress.ip_network("80.249.208.0/21"), "AMS-IX Amsterdam", "Amsterdam", "Netherlands", "NL", 52.3676, 4.9041),
+    (ipaddress.ip_network("2001:7f8:1::/48"), "AMS-IX Amsterdam", "Amsterdam", "Netherlands", "NL", 52.3676, 4.9041),
+    (ipaddress.ip_network("195.66.224.0/22"), "LINX London", "London", "United Kingdom", "GB", 51.5074, -0.1278),
+    (ipaddress.ip_network("195.66.236.0/22"), "LINX London", "London", "United Kingdom", "GB", 51.5074, -0.1278),
+    (ipaddress.ip_network("2001:7f8:4::/48"), "LINX London", "London", "United Kingdom", "GB", 51.5074, -0.1278),
+    (ipaddress.ip_network("185.1.33.0/24"), "UAE-IX Dubai", "Dubai", "United Arab Emirates", "AE", 25.2048, 55.2708),
+    (ipaddress.ip_network("185.1.16.0/24"), "UAE-IX Dubai", "Dubai", "United Arab Emirates", "AE", 25.2048, 55.2708),
+    (ipaddress.ip_network("185.1.242.0/24"), "UAE-IX Dubai", "Dubai", "United Arab Emirates", "AE", 25.2048, 55.2708),
+    (ipaddress.ip_network("206.126.236.0/22"), "Equinix Ashburn", "Ashburn", "United States", "US", 39.0438, -77.4874),
+    (ipaddress.ip_network("27.111.228.0/22"), "Equinix Singapore", "Singapore", "Singapore", "SG", 1.3521, 103.8198),
+    (ipaddress.ip_network("103.16.102.0/23"), "Equinix Singapore", "Singapore", "Singapore", "SG", 1.3521, 103.8198),
+    (ipaddress.ip_network("123.255.90.0/23"), "HKIX Hong Kong", "Hong Kong", "Hong Kong", "HK", 22.3193, 114.1694),
+    (ipaddress.ip_network("212.119.27.0/24"), "France-IX Paris", "Paris", "France", "FR", 48.8566, 2.3522),
+    (ipaddress.ip_network("195.69.144.0/22"), "Equinix Frankfurt", "Frankfurt", "Germany", "DE", 50.1109, 8.6821),
+    (ipaddress.ip_network("202.167.228.0/23"), "Equinix Tokyo", "Tokyo", "Japan", "JP", 35.6762, 139.6503),
+]
+
+# Major global cloud / CDN backbone ASNs whose raw DB-IP registry records often point to HQ
+# (Mountain View, Redmond, Seattle, San Francisco, Ashburn) rather than the physical transit router city.
+CLOUD_BACKBONE_ASNS: set[int] = {
+    15169,   # Google
+    396982,  # Google Cloud
+    8075,    # Microsoft
+    8068,    # Microsoft
+    16509,   # Amazon AWS
+    14618,   # Amazon AWS
+    13335,   # Cloudflare
+    209242,  # Cloudflare
+    32934,   # Meta / Facebook
+    54113,   # Fastly
+    20940,   # Akamai
+    16625,   # Akamai
+    36459,   # GitHub
+    6507,    # Riot Direct
+    45102,   # Alibaba Cloud
+    132203,  # Tencent Cloud
+}
+
 # Real Satellite ISP Autonomous Systems & organization markers
 SATELLITE_ASNS: set[int] = {
     14593,   # SpaceX Starlink
@@ -448,9 +491,41 @@ _RDNS_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\beq([a-z]{3})\.wikimedia\.org$", re.IGNORECASE),
     # Netflix OpenConnect edge: ipv6-c001-lhr001-ix.1.oca.nflxvideo.net -> lhr
     re.compile(r"-([a-z]{3})\d{3}-[a-z0-9.-]+\.oca\.nflxvideo\.net$", re.IGNORECASE),
+    # GitHub load balancers: lb-140-82-121-4-fra.github.com -> fra, lb-140-82-112-4-iad.github.com -> iad
+    re.compile(r"^lb-\d+-\d+-\d+-\d+-([a-z]{3})\.github\.com$", re.IGNORECASE),
+    # Inter.link / European & global transit routers: r6-fra3-de.as5405.net, cr1-ams2-nl.example.net
+    re.compile(
+        r"(?:^|[.-])(fra|ffm|ams|lhr|lon|cdg|par|mrs|mxp|mil|mad|bcn|zrh|vie|muc|ber|dus|ham|dub|arn|waw|prg|ath|sof|bru|sin|hkg|dxb|auh|fjr|bah|doh|ruh|jed|mct|bom|maa|pnq|nrt|tyo|kix|icn|tpe|kul|bkk|syd|mel|iad|ewr|jfk|ord|dfw|lax|sjc|sfo|sea|mia|atl|yyz|yul|yvr|jnb|cpt|gru|khi|isb|lhe)\d*(?:[.-](?:de|nl|uk|gb|fr|it|es|ch|at|ie|se|pl|cz|gr|bg|be|sg|hk|ae|bh|qa|sa|om|in|jp|kr|tw|my|th|au|us|ca|za|br|pk)(?:\.|$)|\.as\d+\.)",
+        re.IGNORECASE,
+    ),
+    # Valve / Riot / Akamai / Equinix / Telia / PCCW / Tata / DigitalOcean / Hetzner router labels
+    re.compile(
+        r"(?:^|[.-])(fra|ffm|ams|lhr|lon|cdg|mrs|mxp|mad|zrh|vie|sin|hkg|dxb|fjr|bah|mct|bom|nrt|icn|syd|iad|ewr|jfk|ord|dfw|lax|sjc|sea|mia|atl|jnb|gru)\d*\.(?:valve\.net|riotgames\.com|equinix\.com|telia\.net|pccw\.com|tatacommunications\.com|cloudflare\.com|amazonaws\.com|googleusercontent\.com)$",
+        re.IGNORECASE,
+    ),
 ]
 
 FiberKmFn = Callable[[float, float, str], Optional[float]]
+
+
+def lookup_ixp_location(ip_str: str) -> Optional[tuple[str, str, str, str, float, float]]:
+    """Return (ixp_name, city, country, country_code, lat, lng) if IP sits on a known public IXP LAN."""
+    clean = (ip_str or "").split("%")[0].strip()
+    if not clean:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        return None
+    for net, ixp_name, city, country, cc, lat, lng in _IXP_PREFIXES:
+        if ip_obj.version == net.version and ip_obj in net:
+            return (ixp_name, city, country, cc, lat, lng)
+    return None
+
+
+def is_cloud_backbone_asn(asn: int = 0) -> bool:
+    """Return True if raw DB-IP coordinates on intermediate hops for this ASN are unreliable HQ stubs."""
+    return bool(asn and int(asn) in CLOUD_BACKBONE_ASNS)
 
 
 def is_satellite_asn_or_org(asn: int = 0, org_name: str = "") -> bool:
@@ -762,15 +837,18 @@ def resolve_intelligent_location(
     verified_hop_geo: Optional[dict[str, Any]] = None,
     verified_edge_pop: Optional[tuple[str, str]] = None,
     fiber_km_fn: Optional[FiberKmFn] = None,
+    access_baseline_ms: float = 22.0,
 ) -> dict[str, Any]:
     """
-    Combine offline DB-IP GeoIP with universal real-time network intelligence for EVERY app:
-      0. Live CDN Edge Response Header PoP (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref` -> 100% ground truth!)
-      1. Carrier/cloud rDNS IATA & cloud-region extraction (guarded by speed-of-light RTT physics)
-      1.5. Background penultimate transit router verification
-      2. Global BGP Anycast edge resolution (with RTT consistency guard & real subsea-fiber distance matching)
-      3. Strict Subsea-Fiber Speed-of-Light RTT Physics validation (catches any stale US/CA/EU GeoIP!)
-      4. Satellite ISP detection (Starlink, OneWeb, Viasat, etc.)
+    Combine offline DB-IP GeoIP with honest, evidence-first real-time network intelligence:
+      0. Live CDN Edge Response Header PoP (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`)
+      1. Ground-truth IXP peering LAN prefix or carrier/cloud rDNS IATA (fiber speed-of-light guarded)
+      2. Verified penultimate traceroute router (`rdns` / `ixp` from a completed trace) — ABOVE guessing!
+      3. Global BGP Anycast edge resolution (tightly regional RTT <= 95ms above access baseline only;
+         never spins cross-continental roulette on ambiguous high-RTT circles!)
+      4. Strict Optical-Fiber Speed-of-Light validation (known providers within regional radius only;
+         unknown ASNs or ambiguous multi-continent RTTs honestly report `rtt_mismatch`!)
+      5. Satellite ISP detection (Starlink, OneWeb, Viasat, etc.)
     """
     out = dict(raw_geo)
     orig_city = str(raw_geo.get("city") or "Unknown")
@@ -788,8 +866,16 @@ def resolve_intelligent_location(
         "satellite" if (home.is_satellite_isp or is_satellite_asn_or_org(asn, org_name)) else "subsea_fiber"
     )
 
-    # Physical-machine RTT, edge header & hop probes are valid relative to `home` when `home` is auto-detected
-    # OR manually pinned within 1500 km of the user's real internet gateway (e.g. Mianwali vs Lahore).
+    baseline = max(5.0, min(90.0, float(access_baseline_ms or 22.0)))
+
+    # Physical-machine RTT, edge header & hop probes apply relative to `home` when `home` is auto-detected
+    # OR manually pinned within 1500 km of the user's real internet gateway (e.g., Mianwali vs Lahore).
+    # For Tier 0 verified edge headers, also allow when physical_coords is unknown (not simulating a distant city).
+    distant_sim = bool(
+        not home.auto_detect
+        and physical_coords is not None
+        and haversine_km(home.lat, home.lng, physical_coords[0], physical_coords[1]) > 1500.0
+    )
     rtt_valid_for_home = bool(
         home.auto_detect
         or (
@@ -797,11 +883,12 @@ def resolve_intelligent_location(
             and haversine_km(home.lat, home.lng, physical_coords[0], physical_coords[1]) <= 1500.0
         )
     )
+    allow_live_edge = not distant_sim
 
     provider = detect_anycast_provider(ip_str, asn=asn, org_name=org_name, domain=domain)
 
     # 0. Ground-Truth Live Edge PoP Header Verification (`CF-RAY`, `X-Amz-Cf-Pop`, `X-Served-By`, `X-MSEdge-Ref`)
-    if rtt_valid_for_home and verified_edge_pop:
+    if allow_live_edge and verified_edge_pop:
         e_code, e_src = verified_edge_pop
         e_info = pop_info(e_code)
         if e_info:
@@ -833,7 +920,26 @@ def resolve_intelligent_location(
             )
             return out
 
-    # 1. Ground-truth rDNS IATA / cloud-region code (guarded by subsea-fiber speed-of-light RTT physics!)
+    # 1a. Ground-truth IXP peering LAN prefix (DE-CIX, AMS-IX, LINX, UAE-IX, Equinix)
+    ixp_hit = lookup_ixp_location(ip_str)
+    if ixp_hit:
+        ixp_name, city, country, cc, lat, lng = ixp_hit
+        changed = (
+            out.get("lat") is None
+            or haversine_km(float(out["lat"]), float(out["lng"]), lat, lng) > 80.0
+        )
+        out["city"] = city
+        out["country"] = country
+        out["country_code"] = cc
+        out["lat"] = round(lat, 4)
+        out["lng"] = round(lng, 4)
+        out["geo_confidence"] = "verified_rdns"
+        if changed:
+            out["geo_corrected"] = True
+            out["geo_note"] = f"Verified IXP peering LAN ({ixp_name}) · DB-IP listed {orig_label}"
+        return out
+
+    # 1b. Ground-truth rDNS IATA / cloud-region code (guarded by subsea-fiber speed-of-light RTT physics!)
     for host_candidate in (rdns_host, domain):
         parsed = parse_hostname_location(host_candidate)
         if parsed:
@@ -868,7 +974,72 @@ def resolve_intelligent_location(
                 out["geo_note"] = f"Verified via DNS/router code ({code}) · DB-IP listed {orig_label}"
             return out
 
-    # 2. Global BGP Anycast Network Resolution
+    # Compute raw DB-IP optical-fiber floor once for Tiers 2-4
+    lat_val = out.get("lat")
+    lng_val = out.get("lng")
+    claimed_km = (
+        haversine_km(home.lat, home.lng, float(lat_val), float(lng_val))
+        if (lat_val is not None and lng_val is not None)
+        else None
+    )
+    direct_floor = (
+        ((claimed_km * 1.22) / 102.0 + baseline * 0.5)
+        if (claimed_km is not None and claimed_km > 3000.0)
+        else ((claimed_km / 102.0) if claimed_km is not None else 0.0)
+    )
+    fiber_floor = (
+        max(direct_floor, float(claimed_fiber_rtt_ms) * 0.85)
+        if (claimed_fiber_rtt_ms is not None and claimed_fiber_rtt_ms > 0)
+        else direct_floor
+    )
+
+    # 2. Verified Penultimate Traceroute Router (rDNS / IXP from completed trace — PRIORITIZED ABOVE Anycast PoP guessing!)
+    if rtt_valid_for_home and verified_hop_geo and verified_hop_geo.get("lat") is not None:
+        h_lat = float(verified_hop_geo["lat"])
+        h_lng = float(verified_hop_geo["lng"])
+        h_dist = haversine_km(home.lat, home.lng, h_lat, h_lng)
+        hop_phys_ok = (
+            rtt_ms is None
+            or rtt_ms <= 1.0
+            or h_dist <= max(750.0, rtt_ms * 102.0)
+        )
+        # Apply verified penultimate hop whenever this is Anycast OR DB-IP violates fiber speed of light
+        dbip_impossible = bool(
+            rtt_ms is not None
+            and rtt_ms > 1.0
+            and claimed_km is not None
+            and claimed_km > 1800.0
+            and rtt_ms < fiber_floor
+        )
+        if hop_phys_ok and (provider or dbip_impossible or lat_val is None):
+            h_city = str(verified_hop_geo.get("city") or "Unknown")
+            h_country = str(verified_hop_geo.get("country") or "Unknown")
+            h_cc = str(verified_hop_geo.get("country_code") or "XX")
+            hop_src = str(verified_hop_geo.get("source") or "transit router")
+            old_lat, old_lng = raw_geo.get("lat"), raw_geo.get("lng")
+            moved_km = (
+                haversine_km(float(old_lat), float(old_lng), h_lat, h_lng)
+                if (old_lat is not None and old_lng is not None)
+                else 9999.0
+            )
+            out["city"] = f"{h_city} (Verified Route)"
+            out["country"] = h_country
+            out["country_code"] = h_cc
+            out["lat"] = round(h_lat, 4)
+            out["lng"] = round(h_lng, 4)
+            out["is_anycast"] = bool(provider or moved_km > 250.0)
+            out["geo_corrected"] = moved_km > 150.0
+            out["geo_confidence"] = "verified_hop"
+            if provider and out["transport_medium"] != "satellite":
+                out["transport_medium"] = "anycast_edge"
+            rtt_part = f" · {rtt_ms:.0f}ms RTT" if (rtt_ms is not None and rtt_ms > 0) else ""
+            out["geo_note"] = (
+                f"Verified via live {hop_src}{rtt_part}"
+                + (f" · DB-IP listed {orig_label}" if moved_km > 150.0 else "")
+            )
+            return out
+
+    # 3. Global BGP Anycast Network Resolution (Honest Regional Guard — NO Cross-Continental Roulette!)
     if provider:
         out["is_anycast"] = True
         if provider == "Cloudflare" and not out.get("org"):
@@ -885,15 +1056,19 @@ def resolve_intelligent_location(
             out["asn"] = 15169
 
         resolved_pop: Optional[tuple[str, str, str, str, float, float]] = None
+        net_rtt: Optional[float] = (
+            max(0.0, float(rtt_ms) - baseline)
+            if (rtt_valid_for_home and rtt_ms is not None and rtt_ms > 1.0)
+            else None
+        )
 
-        # Only assign `live_cf_colo` (from 1.1.1.1) when RTT is actually consistent with that local PoP!
-        # (Free-tier Cloudflare zones often route to SIN/MCT/FRA at 120-160ms even when 1.1.1.1 hits KHI at 40ms!)
+        # Confirm `live_cf_colo` (from 1.1.1.1) when RTT is consistent with that local PoP
         if provider == "Cloudflare" and live_cf_colo:
             cf_info = pop_info(live_cf_colo)
             if cf_info:
                 c_city, c_country, c_cc, c_lat, c_lng = cf_info
                 c_dist = haversine_km(home.lat, home.lng, c_lat, c_lng)
-                max_expected_colo_rtt = max(85.0, c_dist / 32.0 + 48.0)
+                max_expected_colo_rtt = max(85.0, baseline + c_dist / 32.0 + 35.0)
                 colo_rtt_ok = (
                     not rtt_valid_for_home
                     or rtt_ms is None
@@ -902,16 +1077,46 @@ def resolve_intelligent_location(
                 if colo_rtt_ok and (rtt_valid_for_home or c_dist <= 2200.0):
                     resolved_pop = (live_cf_colo.upper(), c_city, c_country, c_cc, c_lat, c_lng)
 
+        # If measured RTT puts us in the ambiguous multi-continent ring (> 95ms above access baseline)
+        # where Europe, East Asia, and South Africa overlap, DO NOT spin the PoP roulette wheel!
+        if resolved_pop is None and net_rtt is not None and net_rtt > 95.0:
+            if out["transport_medium"] != "satellite":
+                out["transport_medium"] = "anycast_edge"
+            dbip_impossible = bool(
+                claimed_km is not None and claimed_km > 1800.0 and float(rtt_ms or 0.0) < fiber_floor
+            )
+            if dbip_impossible or lat_val is None:
+                out["geo_confidence"] = "rtt_mismatch"
+                out["geo_corrected"] = False
+                if lat_val is None:
+                    # Ensure flow can still render cleanly if raw DB-IP lacked coordinates
+                    code, c_city, c_country, c_cc, c_lat, c_lng, _ = nearest_pop(
+                        home.lat, home.lng, provider=provider, home_country_code=home.country_code
+                    )
+                    out["city"] = f"{c_city} ({provider} — Est.)"
+                    out["country"] = c_country
+                    out["country_code"] = c_cc
+                    out["lat"] = round(c_lat, 4)
+                    out["lng"] = round(c_lng, 4)
+                out["geo_note"] = (
+                    f"{provider} Anycast · Measured {rtt_ms:.0f}ms RTT is faster than optical fiber limit "
+                    f"to {orig_label} (~{fiber_floor:.0f}ms) — exact regional edge hidden by CDN/ICMP filtering"
+                )
+            else:
+                out["geo_confidence"] = "anycast_edge"
+                out["geo_note"] = f"{provider} Anycast · {rtt_ms:.0f}ms RTT consistent with {orig_label}"
+            return out
+
         if resolved_pop is None:
             est_target_km: Optional[float] = None
             max_phys_km: Optional[float] = None
             est_fiber_km: Optional[float] = None
             max_fiber_km: Optional[float] = None
-            if rtt_valid_for_home and rtt_ms is not None and rtt_ms > 20.0:
-                est_target_km = max(150.0, (rtt_ms - 25.0) * 42.0)
-                max_phys_km = max(700.0, rtt_ms * 98.0)
-                est_fiber_km = max(200.0, (rtt_ms - 22.0) * 68.0)
-                max_fiber_km = max(950.0, rtt_ms * 102.0)
+            if net_rtt is not None and rtt_ms is not None and rtt_ms > 20.0:
+                est_target_km = max(140.0, net_rtt * 44.0)
+                max_phys_km = max(700.0, float(rtt_ms) * 98.0)
+                est_fiber_km = max(180.0, net_rtt * 72.0)
+                max_fiber_km = max(950.0, float(rtt_ms) * 102.0)
             code, c_city, c_country, c_cc, c_lat, c_lng, _ = nearest_pop(
                 home.lat,
                 home.lng,
@@ -949,7 +1154,7 @@ def resolve_intelligent_location(
             via_part = (
                 "live BGP trace"
                 if (provider == "Cloudflare" and p_code == live_cf_colo.upper() and rtt_valid_for_home)
-                else ("fiber-RTT matched PoP" if (rtt_valid_for_home and rtt_ms and rtt_ms > 20.0) else "nearest regional PoP")
+                else ("regional fiber-RTT matched PoP" if (rtt_valid_for_home and rtt_ms and rtt_ms > 20.0) else "nearest regional PoP")
             )
             out["geo_note"] = (
                 f"{provider} Anycast Edge ({p_code}) via {via_part}{rtt_part} · "
@@ -957,78 +1162,50 @@ def resolve_intelligent_location(
             )
         return out
 
-    # 3. Strict Speed-of-Light Optical Fiber RTT Physics Validation (Universal for EVERY App & Server!)
+    # 4. Strict Speed-of-Light Optical Fiber RTT Physics Validation (Non-Anycast Servers)
     # Light in silica fiber (n ≈ 1.468) travels at ~204.2 km/ms one-way => round-trip floor = km / 102.1 ms.
-    lat_val = out.get("lat")
-    lng_val = out.get("lng")
     if (
         rtt_valid_for_home
         and rtt_ms is not None
         and rtt_ms > 1.0
-        and lat_val is not None
-        and lng_val is not None
+        and claimed_km is not None
+        and claimed_km > 1800.0
+        and rtt_ms < fiber_floor
     ):
-        claimed_km = haversine_km(home.lat, home.lng, float(lat_val), float(lng_val))
-        direct_floor = claimed_km / 102.0
-        fiber_floor = (
-            max(direct_floor, float(claimed_fiber_rtt_ms) * 0.85)
-            if (claimed_fiber_rtt_ms is not None and claimed_fiber_rtt_ms > 0)
-            else direct_floor
-        )
-        if claimed_km > 1800.0 and rtt_ms < fiber_floor:
-            # First prefer a real measured penultimate transit router city when physically valid!
-            if verified_hop_geo and verified_hop_geo.get("lat") is not None:
-                h_lat = float(verified_hop_geo["lat"])
-                h_lng = float(verified_hop_geo["lng"])
-                h_dist = haversine_km(home.lat, home.lng, h_lat, h_lng)
-                if h_dist <= max(700.0, rtt_ms * 95.0):
-                    h_city = str(verified_hop_geo.get("city") or "Unknown")
-                    h_country = str(verified_hop_geo.get("country") or "Unknown")
-                    h_cc = str(verified_hop_geo.get("country_code") or "XX")
-                    hop_src = str(verified_hop_geo.get("source") or "transit router")
-                    out["city"] = f"{h_city} (Verified Route)"
-                    out["country"] = h_country
-                    out["country_code"] = h_cc
-                    out["lat"] = round(h_lat, 4)
-                    out["lng"] = round(h_lng, 4)
-                    out["is_anycast"] = True
-                    out["geo_corrected"] = True
-                    out["geo_confidence"] = "verified_hop"
-                    out["geo_note"] = (
-                        f"RTT {rtt_ms:.0f}ms < {fiber_floor:.0f}ms limit for {orig_label} · "
-                        f"verified via live {hop_src}"
-                    )
-                    return out
+        net_rtt = max(0.0, float(rtt_ms) - baseline)
+        org_low = org_name.lower()
+        cand_codes: Optional[tuple[str, ...]] = None
+        label_suffix = "Regional Edge"
+        if asn == 6507 or "riot games" in org_low:
+            cand_codes = RIOT_POPS
+            label_suffix = "Riot Server"
+        elif asn in (15169, 396982) or "google" in org_low:
+            cand_codes = GOOGLE_EDGE_POPS
+        elif asn in (16509, 14618) or "amazon" in org_low:
+            cand_codes = CLOUDFRONT_POPS
+        elif asn in (8068, 8075) or "microsoft" in org_low:
+            cand_codes = MICROSOFT_EDGE_POPS
+        elif asn in (20940, 16625) or "akamai" in org_low:
+            cand_codes = AKAMAI_POPS
+        elif asn in (45102, 132203, 37963) or any(
+            k in org_low for k in ("alibaba", "aliyun", "tencent", "lilith", "bytedance")
+        ):
+            cand_codes = ASIAN_GAME_CLOUD_POPS
+            label_suffix = "Game Cloud Edge"
 
-            max_phys_km = max(600.0, rtt_ms * 98.0)
-            target_est_km = max(140.0, (rtt_ms - 24.0) * 42.0)
-            target_est_fiber_km = max(200.0, (rtt_ms - 22.0) * 68.0)
-            max_est_fiber_km = max(950.0, rtt_ms * 102.0)
+        # Only resolve to a regional PoP when BOTH the provider footprint is known AND RTT is
+        # tightly bounded regionally (<= 95ms above access baseline). NEVER fall back to
+        # CLOUDFLARE_POPS for unknown ASNs and NEVER guess across continents!
+        if cand_codes is not None and net_rtt <= 95.0:
+            max_phys_km = max(600.0, float(rtt_ms) * 98.0)
+            target_est_km = max(140.0, net_rtt * 44.0)
+            target_est_fiber_km = max(180.0, net_rtt * 72.0)
+            max_est_fiber_km = max(950.0, float(rtt_ms) * 102.0)
 
-            org_low = org_name.lower()
-            label_suffix = "Regional Edge"
-            if asn == 6507 or "riot games" in org_low:
-                cand_codes = RIOT_POPS
-                label_suffix = "Riot Server"
-            elif asn in (15169, 396982) or "google" in org_low:
-                cand_codes = GOOGLE_EDGE_POPS
-            elif asn in (16509, 14618) or "amazon" in org_low:
-                cand_codes = CLOUDFRONT_POPS
-            elif asn in (8068, 8075) or "microsoft" in org_low:
-                cand_codes = MICROSOFT_EDGE_POPS
-            elif asn in (20940, 16625) or "akamai" in org_low:
-                cand_codes = AKAMAI_POPS
-            elif asn in (45102, 132203, 37963) or any(k in org_low for k in ("alibaba", "aliyun", "tencent", "lilith", "bytedance")):
-                cand_codes = ASIAN_GAME_CLOUD_POPS
-                label_suffix = "Game Cloud Edge"
-            else:
-                cand_codes = CLOUDFLARE_POPS
-
-            cand_codes = _filter_reachable_pops(cand_codes, home.country_code)
-
+            filtered_codes = _filter_reachable_pops(cand_codes, home.country_code)
             best_pop = None
             best_err = 1e18
-            for code in cand_codes:
+            for code in filtered_codes:
                 info = POP_COORDS.get(code)
                 if not info:
                     continue
@@ -1060,7 +1237,16 @@ def resolve_intelligent_location(
                 out["geo_confidence"] = "rtt_physics"
                 out["geo_note"] = (
                     f"RTT {rtt_ms:.0f}ms < {fiber_floor:.0f}ms optical fiber limit for {orig_label} "
-                    f"· resolved to {label_suffix.lower()} ({p_code})"
+                    f"· estimated regional {label_suffix.lower()} ({p_code})"
                 )
+                return out
+
+        # Honest mismatch reporting: unknown ASN or ambiguous intercontinental RTT radius!
+        out["geo_confidence"] = "rtt_mismatch"
+        out["geo_corrected"] = False
+        out["geo_note"] = (
+            f"Measured {rtt_ms:.0f}ms RTT is faster than optical fiber limit to {orig_label} "
+            f"(~{fiber_floor:.0f}ms) — exact regional edge hidden by CDN/ICMP filtering"
+        )
 
     return out

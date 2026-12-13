@@ -36,6 +36,25 @@ export function satelliteRouteKey(
   return `${home.lat.toFixed(2)},${home.lng.toFixed(2)}->${flow.lat.toFixed(2)},${flow.lng.toFixed(2)}`;
 }
 
+/**
+ * Zero-blink route resolver: looks up the latest `cableRouteKey`, and while an updated key
+ * (e.g. after auto-trace adds intermediate waypoints) is still fetching in flight, retains
+ * the flow's previously rendered route so cables NEVER blink blank on the 3D globe!
+ */
+export function resolveCableRouteWithFallback(
+  routes: Map<string, CableRouteInfo>,
+  fallbackByFlowId: Map<string, CableRouteInfo>,
+  flowId: string,
+  routeKey: string,
+): CableRouteInfo | null {
+  const exact = routes.get(routeKey);
+  if (exact) {
+    fallbackByFlowId.set(flowId, exact);
+    return exact;
+  }
+  return fallbackByFlowId.get(flowId) ?? null;
+}
+
 const MAX_CACHED_ROUTES = 1500;
 
 /**

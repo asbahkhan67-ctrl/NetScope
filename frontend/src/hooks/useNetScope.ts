@@ -6,10 +6,12 @@ import type {
   EngineStatus,
   GroundStation,
   HomeLocation,
+  PhoneSyncStatus,
   PrivacyReport,
   ReplayFrame,
   SessionRecord,
   TracerouteResult,
+  UdpRecentEvent,
 } from '../types/network';
 import { computeReplayBwHistory, computeReplayPrivacy } from '../utils/replayStats';
 
@@ -46,6 +48,7 @@ export function useNetScope() {
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [home, setHome] = useState<HomeLocation>(DEFAULT_HOME);
   const [flowsMap, setFlowsMap] = useState<Map<string, ConnectionFlow>>(() => new Map());
+  const [udpRecentEvents, setUdpRecentEvents] = useState<UdpRecentEvent[]>([]);
   const [privacy, setPrivacy] = useState<PrivacyReport>(DEFAULT_PRIVACY);
   const [bandwidth, setBandwidth] = useState<{ bps_in: number; bps_out: number }>({
     bps_in: 0,
@@ -136,6 +139,9 @@ export function useNetScope() {
               for (const f of msg.flows) next.set(f.flow_id, f);
               setFlowsMap(next);
             }
+            if (Array.isArray(msg.udp_recent_events)) {
+              setUdpRecentEvents(msg.udp_recent_events);
+            }
             if (msg.privacy) setPrivacy(msg.privacy);
             if (msg.bandwidth) setBandwidth(msg.bandwidth);
           } else if (msg.type === 'flow_delta') {
@@ -159,6 +165,9 @@ export function useNetScope() {
               });
             }
             if (msg.privacy) setPrivacy(msg.privacy);
+            if (Array.isArray(msg.udp_recent_events)) {
+              setUdpRecentEvents(msg.udp_recent_events);
+            }
             if (msg.bandwidth) {
               setBandwidth(msg.bandwidth);
               setBwHistory((prev) => {
@@ -407,6 +416,8 @@ export function useNetScope() {
       lng: number;
       auto_detect: boolean;
       detected_method?: string;
+      accuracy_m?: number | null;
+      location_source?: string;
     }) => {
       const res = await fetch('/api/settings/home', {
         method: 'POST',
@@ -436,15 +447,62 @@ export function useNetScope() {
   }, []);
 
   const detectDeviceLocation = useCallback(async (): Promise<DeviceLocationResult | null> => {
-    // 1. Try browser / WebView2 Geolocation API first (same GPS/Wi-Fi API Google Maps uses!)
+    // 1. Try browser / WebView2 Geolocation API with a 10 s watchPosition accuracy-refinement loop!
+    let browserErrNote = '';
     if (typeof navigator !== 'undefined' && navigator.geolocation) {
-      const browserPos = await new Promise<GeolocationPosition | null>((resolve) => {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => resolve(pos),
-          () => resolve(null),
-          { enableHighAccuracy: true, timeout: 6000, maximumAge: 60000 },
-        );
+      const browserResult = await new Promise<{
+        pos: GeolocationPosition | null;
+        errMsg: string;
+      }>((resolve) => {
+        let bestPos: GeolocationPosition | null = null;
+        let settled = false;
+        let watchId: number | null = null;
+
+        const finish = (errMsg = '') => {
+          if (settled) return;
+          settled = true;
+          if (watchId !== null) {
+            try {
+              navigator.geolocation.clearWatch(watchId);
+            } catch {
+              // ignore
+            }
+          }
+          resolve({ pos: bestPos, errMsg });
+        };
+
+        const timer = window.setTimeout(() => finish(''), 7000);
+        try {
+          watchId = navigator.geolocation.watchPosition(
+            (pos) => {
+              if (!bestPos || pos.coords.accuracy < bestPos.coords.accuracy) {
+                bestPos = pos;
+              }
+              if (pos.coords.accuracy <= 65) {
+                window.clearTimeout(timer);
+                finish('');
+              }
+            },
+            (err) => {
+              window.clearTimeout(timer);
+              const reason =
+                err.code === 1
+                  ? 'Browser location permission denied'
+                  : err.code === 2
+                    ? 'Device GPS/Wi-Fi sensor unavailable'
+                    : 'Browser geolocation timed out';
+              finish(reason);
+            },
+            { enableHighAccuracy: true, timeout: 6500, maximumAge: 0 },
+          );
+        } catch {
+          window.clearTimeout(timer);
+          finish('');
+        }
       });
+
+      browserErrNote = browserResult.errMsg;
+      const browserPos = browserResult.pos;
       if (browserPos && browserPos.coords.accuracy <= 5000) {
         const { latitude, longitude, accuracy } = browserPos.coords;
         try {
@@ -461,12 +519,12 @@ export function useNetScope() {
               city: geo.city || 'Current Location',
               country: geo.country || 'Unknown',
               country_code: geo.country_code || 'XX',
-              lat: Number(latitude.toFixed(4)),
-              lng: Number(longitude.toFixed(4)),
-              auto_detect: true,
-              detected_method: 'device_gps',
+              lat: Number(latitude.toFixed(5)),
+              lng: Number(longitude.toFixed(5)),
+              auto_detect: false,
+              detected_method: accuracy <= 40 ? 'device_gps' : 'os_wifi',
               accuracy_m: Math.round(accuracy),
-              location_source: 'Device GPS/Wi-Fi',
+              location_source: accuracy <= 40 ? 'Device GPS' : 'Device Wi-Fi',
             }),
           });
           if (saveRes.ok) {
@@ -474,30 +532,88 @@ export function useNetScope() {
             setHome(updated);
             return {
               precise: true,
-              source: 'Device GPS/Wi-Fi',
+              source: accuracy <= 40 ? 'Device GPS' : 'Device Wi-Fi',
               accuracy_m: Math.round(accuracy),
-              message: `Exact device location detected (±${Math.round(accuracy)} m via GPS/Wi-Fi)`,
+              os_status: 'ready',
+              message: `Exact device location locked (±${Math.round(accuracy)} m via ${accuracy <= 40 ? 'GPS' : 'Wi-Fi'})`,
               home: updated,
             };
           }
         } catch {
-          // fall through to Windows native Geolocator
+          // fall through to OS + active Wi-Fi BSSID positioning
         }
       }
     }
 
-    // 2. Fallback to backend Windows WinRT Location Service (`Windows.Devices.Geolocation.Geolocator`) + ISP check
+    // 2. Backend OS Location (WinRT / Linux gpsd + GeoClue2) + Active Wi-Fi BSSID triangulation
     try {
       const res = await fetch('/api/settings/home/device-location', { method: 'POST' });
       if (res.ok) {
         const data: DeviceLocationResult = await res.json();
         if (data.home) setHome(data.home);
+        if (!data.precise && browserErrNote && !data.message.includes(browserErrNote)) {
+          data.message = `${browserErrNote}. ${data.message}`;
+        }
         return data;
       }
     } catch {
       // ignore offline transient
     }
     return null;
+  }, []);
+
+  const saveGoogleGeoKey = useCallback(async (apiKey: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/settings/home/google-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: apiKey }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.status) setStatus(data.status);
+        return Boolean(data.configured);
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }, []);
+
+  const openOsLocationSettings = useCallback(async (): Promise<void> => {
+    try {
+      await fetch('/api/settings/home/open-os-location-settings', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const startPhoneSync = useCallback(async (): Promise<PhoneSyncStatus | null> => {
+    try {
+      const res = await fetch('/api/settings/home/phone-sync/start', { method: 'POST' });
+      if (res.ok) return await res.json();
+    } catch {
+      // ignore
+    }
+    return null;
+  }, []);
+
+  const pollPhoneSync = useCallback(async (): Promise<PhoneSyncStatus | null> => {
+    try {
+      const res = await fetch('/api/settings/home/phone-sync/status');
+      if (res.ok) return await res.json();
+    } catch {
+      // ignore
+    }
+    return null;
+  }, []);
+
+  const stopPhoneSync = useCallback(async (): Promise<void> => {
+    try {
+      await fetch('/api/settings/home/phone-sync/stop', { method: 'POST' });
+    } catch {
+      // ignore
+    }
   }, []);
 
   const setHomeByCoordinates = useCallback(
@@ -520,10 +636,12 @@ export function useNetScope() {
             city: geo.city || 'Selected Location',
             country: geo.country || 'Unknown',
             country_code: geo.country_code || 'XX',
-            lat: Number(lat.toFixed(4)),
-            lng: Number(lng.toFixed(4)),
+            lat: Number(lat.toFixed(5)),
+            lng: Number(lng.toFixed(5)),
             auto_detect: false,
             detected_method: 'map_pick',
+            accuracy_m: null,
+            location_source: 'Map Pin',
           }),
         });
         if (res.ok) {
@@ -613,6 +731,7 @@ export function useNetScope() {
     status,
     home: displayedHome,
     flows: displayedFlows,
+    udpRecentEvents,
     privacy: displayedPrivacy,
     bandwidth: displayedBandwidth,
     bwHistory: displayedBwHistory,
@@ -641,6 +760,11 @@ export function useNetScope() {
     updateHomeLocation,
     autoDetectHome,
     detectDeviceLocation,
+    saveGoogleGeoKey,
+    openOsLocationSettings,
+    startPhoneSync,
+    pollPhoneSync,
+    stopPhoneSync,
     setHomeByCoordinates,
     retryFullCapture,
     elevateCapture,

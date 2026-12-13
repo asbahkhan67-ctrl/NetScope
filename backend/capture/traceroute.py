@@ -16,11 +16,19 @@ import uuid
 from typing import Awaitable, Callable, Optional
 
 from backend.capture.fast_tracer import (
+    MIN_WIN32_ICMP_TIMEOUT_MS,
     run_fast_parallel_trace,
     win32_parallel_icmp_ready,
 )
 from backend.config import get_platform_name
-from backend.enrichment.anycast import resolve_intelligent_location
+from backend.enrichment.anycast import (
+    FiberKmFn,
+    detect_anycast_provider,
+    is_cloud_backbone_asn,
+    lookup_ixp_location,
+    parse_hostname_location,
+    resolve_intelligent_location,
+)
 from backend.enrichment.geoip import (
     GeoIPEnricher,
     haversine_km,
@@ -83,9 +91,13 @@ class TracerouteRunner:
         prev_country: str = "",
         prev_cc: str = "",
         physical_coords: Optional[tuple[float, float]] = None,
+        fiber_km_fn: Optional[FiberKmFn] = None,
+        verified_edge_pop: Optional[tuple[str, str]] = None,
+        access_baseline_ms: float = 22.0,
+        is_target: Optional[bool] = None,
     ) -> TracerouteHop:
         if is_timeout or not ip:
-            return TracerouteHop(ttl=ttl, is_timeout=True)
+            return TracerouteHop(ttl=ttl, is_timeout=True, verified_by="timeout")
 
         if is_local_or_private(ip) or (ttl <= 2 and is_local_ipv6_lan(ip)):
             delta = round(rtt_ms - prev_rtt, 1) if (rtt_ms is not None and prev_rtt is not None) else rtt_ms
@@ -105,6 +117,7 @@ class TracerouteRunner:
                     lng=prev_lng,
                     is_timeout=False,
                     is_private=True,
+                    verified_by="carrier_core",
                     latency_delta_ms=max(0.0, delta) if delta is not None else None,
                     distance_km=0.0,
                 )
@@ -122,20 +135,58 @@ class TracerouteRunner:
                 lng=home.lng,
                 is_timeout=False,
                 is_private=True,
+                verified_by="home",
                 latency_delta_ms=max(0.0, delta) if delta is not None else None,
                 distance_km=0.0,
             )
 
         raw_info = self.geoip.lookup(ip)
-        info = resolve_intelligent_location(
-            ip_str=ip,
-            raw_geo=raw_info,
-            home=home,
-            rdns_host=hostname,
-            rtt_ms=rtt_ms,
-            live_cf_colo=home.cf_colo,
-            physical_coords=physical_coords,
-        )
+        asn = int(raw_info.get("asn") or 0)
+        org = str(raw_info.get("org") or "")
+
+        if is_target is False:
+            ixp_hit = lookup_ixp_location(ip)
+            parsed = parse_hostname_location(hostname)
+            if ixp_hit:
+                ixp_name, c, co, cc, lat, lng = ixp_hit
+                info: dict = {"city": c, "country": co, "country_code": cc, "lat": round(lat, 4), "lng": round(lng, 4), "asn": asn, "org": org or ixp_name, "geo_confidence": "ixp"}
+            elif parsed:
+                _code, c, co, cc, lat, lng = parsed
+                info = {"city": c, "country": co, "country_code": cc, "lat": round(lat, 4), "lng": round(lng, 4), "asn": asn, "org": org, "geo_confidence": "rdns"}
+            elif is_cloud_backbone_asn(asn) or detect_anycast_provider(ip, asn=asn, org_name=org, domain=hostname):
+                info = {"city": "", "country": "", "country_code": "", "lat": None, "lng": None, "asn": asn, "org": org, "geo_confidence": "unlocated"}
+            else:
+                info = resolve_intelligent_location(
+                    ip_str=ip,
+                    raw_geo=raw_info,
+                    home=home,
+                    rdns_host=hostname,
+                    rtt_ms=rtt_ms,
+                    live_cf_colo=home.cf_colo,
+                    physical_coords=physical_coords,
+                    fiber_km_fn=fiber_km_fn,
+                    access_baseline_ms=access_baseline_ms,
+                )
+        else:
+            claimed_fiber_rtt: Optional[float] = None
+            if fiber_km_fn is not None and raw_info.get("lat") is not None and raw_info.get("lng") is not None:
+                fkm = fiber_km_fn(float(raw_info["lat"]), float(raw_info["lng"]), str(raw_info.get("country") or ""))
+                if fkm is not None and fkm > 0:
+                    claimed_fiber_rtt = round(float(fkm) / 100.0, 1)
+            info = resolve_intelligent_location(
+                ip_str=ip,
+                raw_geo=raw_info,
+                home=home,
+                rdns_host=hostname,
+                rtt_ms=rtt_ms,
+                live_cf_colo=home.cf_colo,
+                physical_coords=physical_coords,
+                claimed_fiber_rtt_ms=claimed_fiber_rtt,
+                verified_edge_pop=verified_edge_pop,
+                fiber_km_fn=fiber_km_fn,
+                access_baseline_ms=access_baseline_ms,
+            )
+
         lat = info.get("lat")
         lng = info.get("lng")
         dist = None
@@ -154,13 +205,14 @@ class TracerouteRunner:
             rtt_ms=round(rtt_ms, 1) if rtt_ms is not None else None,
             asn=int(info.get("asn") or 0),
             org_name=str(info.get("org") or ""),
-            city=str(info.get("city") or "Unknown"),
-            country=str(info.get("country") or "Unknown"),
-            country_code=str(info.get("country_code") or "XX"),
+            city=str(info.get("city") or ""),
+            country=str(info.get("country") or ""),
+            country_code=str(info.get("country_code") or ""),
             lat=lat,
             lng=lng,
             is_timeout=False,
             is_private=False,
+            verified_by=str(info.get("geo_confidence") or "geoip"),
             latency_delta_ms=delta,
             distance_km=dist,
         )
@@ -173,8 +225,11 @@ class TracerouteRunner:
         target_domain: str = "",
         app_name: str = "",
         flow_id: str = "",
-        max_hops: int = 24,
+        max_hops: int = 26,
         physical_coords: Optional[tuple[float, float]] = None,
+        fiber_km_fn: Optional[FiberKmFn] = None,
+        verified_edge_pop: Optional[tuple[str, str]] = None,
+        access_baseline_ms: float = 22.0,
     ) -> TracerouteResult:
         trace_id = f"tr-{uuid.uuid4().hex[:10]}"
         # Defense-in-depth IP validation against CLI flag injection or CIDR/hostname probing
@@ -225,31 +280,75 @@ class TracerouteRunner:
                 loop = asyncio.get_running_loop()
                 summary = await loop.run_in_executor(
                     None,
-                    run_fast_parallel_trace,
-                    target_ip,
-                    self.geoip,
-                    home,
-                    max_hops,
-                    950,
-                    443,
-                    self.scapy_active,
-                    physical_coords,
+                    lambda: run_fast_parallel_trace(
+                        target_ip=target_ip,
+                        geoip=self.geoip,
+                        home=home,
+                        max_hops=max_hops,
+                        timeout_ms=max(1800, MIN_WIN32_ICMP_TIMEOUT_MS),
+                        remote_port=443,
+                        scapy_active=self.scapy_active,
+                        physical_coords=physical_coords,
+                        fiber_km_fn=fiber_km_fn,
+                        verified_edge_pop=verified_edge_pop,
+                        access_baseline_ms=access_baseline_ms,
+                    ),
                 )
                 result.engine = summary.engine
-                if summary.full_hops:
+                if summary.full_hops and summary.public_hop_count > 0:
+                    for hop in summary.full_hops:
+                        result.hops.append(hop)
+                        await on_update(result, hop)
+                elif summary.full_hops:
                     for hop in summary.full_hops:
                         result.hops.append(hop)
                         await on_update(result, hop)
                 else:
                     result.engine = "tracert"
-                    await self._run_native(result, home, on_update, max_hops, physical_coords)
+                    await self._run_native(
+                        result,
+                        home,
+                        on_update,
+                        max_hops,
+                        physical_coords,
+                        fiber_km_fn=fiber_km_fn,
+                        verified_edge_pop=verified_edge_pop,
+                        access_baseline_ms=access_baseline_ms,
+                    )
             elif self.scapy_active:
-                ok = await self._run_scapy(result, home, on_update, max_hops, physical_coords)
+                ok = await self._run_scapy(
+                    result,
+                    home,
+                    on_update,
+                    max_hops,
+                    physical_coords,
+                    fiber_km_fn=fiber_km_fn,
+                    verified_edge_pop=verified_edge_pop,
+                    access_baseline_ms=access_baseline_ms,
+                )
                 if not ok:
                     result.engine = "tracert" if self._platform == "windows" else "traceroute"
-                    await self._run_native(result, home, on_update, max_hops, physical_coords)
+                    await self._run_native(
+                        result,
+                        home,
+                        on_update,
+                        max_hops,
+                        physical_coords,
+                        fiber_km_fn=fiber_km_fn,
+                        verified_edge_pop=verified_edge_pop,
+                        access_baseline_ms=access_baseline_ms,
+                    )
             else:
-                await self._run_native(result, home, on_update, max_hops, physical_coords)
+                await self._run_native(
+                    result,
+                    home,
+                    on_update,
+                    max_hops,
+                    physical_coords,
+                    fiber_km_fn=fiber_km_fn,
+                    verified_edge_pop=verified_edge_pop,
+                    access_baseline_ms=access_baseline_ms,
+                )
 
             result.status = "completed"
             result.completed_at = time.time()
@@ -268,6 +367,9 @@ class TracerouteRunner:
         on_update: HopCallback,
         max_hops: int,
         physical_coords: Optional[tuple[float, float]] = None,
+        fiber_km_fn: Optional[FiberKmFn] = None,
+        verified_edge_pop: Optional[tuple[str, str]] = None,
+        access_baseline_ms: float = 22.0,
     ) -> bool:
         """Fast Scapy ICMP TTL probe loop."""
         loop = asyncio.get_running_loop()
@@ -319,6 +421,10 @@ class TracerouteRunner:
                 prev_country=prev_country,
                 prev_cc=prev_cc,
                 physical_coords=physical_coords,
+                fiber_km_fn=fiber_km_fn,
+                verified_edge_pop=verified_edge_pop,
+                access_baseline_ms=access_baseline_ms,
+                is_target=(hop_ip == result.target_ip),
             )
 
             result.hops.append(hop)
@@ -350,14 +456,17 @@ class TracerouteRunner:
         on_update: HopCallback,
         max_hops: int,
         physical_coords: Optional[tuple[float, float]] = None,
+        fiber_km_fn: Optional[FiberKmFn] = None,
+        verified_edge_pop: Optional[tuple[str, str]] = None,
+        access_baseline_ms: float = 22.0,
     ) -> None:
         """Cross-platform streaming wrapper for OS tracert / traceroute."""
         loop = asyncio.get_running_loop()
         if self._platform == "windows":
-            cmd = ["tracert", "-d", "-w", "900", "-h", str(max_hops), result.target_ip]
+            cmd = ["tracert", "-d", "-w", "1500", "-h", str(max_hops), result.target_ip]
             kwargs = {"creationflags": getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0x08000000)}
         else:
-            cmd = ["traceroute", "-n", "-w", "1", "-q", "2", "-m", str(max_hops), "--", result.target_ip]
+            cmd = ["traceroute", "-n", "-w", "2", "-q", "2", "-m", str(max_hops), "--", result.target_ip]
             kwargs = {}
 
         proc = await asyncio.create_subprocess_exec(
@@ -425,6 +534,10 @@ class TracerouteRunner:
                 prev_country=prev_country,
                 prev_cc=prev_cc,
                 physical_coords=physical_coords,
+                fiber_km_fn=fiber_km_fn,
+                verified_edge_pop=verified_edge_pop,
+                access_baseline_ms=access_baseline_ms,
+                is_target=(hop_ip == result.target_ip),
             )
 
             result.hops.append(hop)

@@ -155,7 +155,7 @@ def main() -> int:
         import webview
 
         print(f"Launching NetScope Desktop Window ({url})...")
-        webview.create_window(
+        win = webview.create_window(
             title="NetScope — See Your Internet",
             url=url,
             width=1440,
@@ -164,6 +164,41 @@ def main() -> int:
             background_color="#030712",
             text_select=True,
         )
+
+        def _configure_webview2_permissions() -> None:
+            """Grant loopback Geolocation permission inside Windows pywebview WebView2 (NetScope.exe)."""
+            try:
+                from webview.platforms import edgechromium  # type: ignore
+
+                for inst in getattr(edgechromium.EdgeChrome, "instances", []) or []:
+                    wv = getattr(inst, "webview", None)
+                    core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                    if core is None:
+                        continue
+
+                    def _on_perm(_sender, args) -> None:
+                        try:
+                            uri = str(getattr(args, "Uri", "") or "")
+                            kind = str(getattr(args, "PermissionKind", "") or "")
+                            if (
+                                uri.startswith(("http://127.0.0.1", "http://localhost"))
+                                and "geolocation" in kind.lower()
+                            ):
+                                from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
+
+                                args.State = CoreWebView2PermissionState.Allow
+                        except Exception:
+                            pass
+
+                    core.PermissionRequested += _on_perm
+            except Exception:
+                pass
+
+        try:
+            win.events.loaded += _configure_webview2_permissions
+        except Exception:
+            pass
+
         webview.start(debug=False)
     except Exception as exc:
         print(f"[WARN] Native desktop window unavailable ({exc}); opening in browser instead.")

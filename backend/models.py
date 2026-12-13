@@ -22,7 +22,15 @@ GeoConfidenceType = Literal[
     "verified_rdns",
     "anycast_edge",
     "rtt_physics",
+    "rtt_mismatch",
     "geoip",
+]
+TraceStatusType = Literal["full", "partial", "blocked", "pending"]
+RouteFidelityType = Literal[
+    "measured_hops",
+    "hop_anchored_cable",
+    "estimated_cable",
+    "direct_geoip",
 ]
 
 
@@ -57,7 +65,7 @@ class FlowHopSummary(BaseModel):
     lng: float = 0.0
     is_private: bool = False
     is_satellite: bool = False
-    verified_by: str = "geoip"  # rdns | geoip | home | carrier_core | target
+    verified_by: str = "geoip"  # rdns | ixp | geoip | home | carrier_core | target | unlocated
 
 
 class ConnectionFlow(BaseModel):
@@ -98,8 +106,10 @@ class ConnectionFlow(BaseModel):
     packets_recv: int = 0
     first_seen: float = 0.0
     last_seen: float = 0.0
+    last_activity_at: float = 0.0
     is_active: bool = True
     is_encrypted: bool = True
+    rate_estimated: bool = False
     rtt_ms: Optional[float] = None
     is_anycast: bool = False
     geo_corrected: bool = False
@@ -109,9 +119,38 @@ class ConnectionFlow(BaseModel):
     transport_medium: str = "subsea_fiber"  # subsea_fiber | terrestrial_fiber | satellite | anycast_edge
     transport_evidence: str = ""
     trace_verified: bool = False
+    trace_status: TraceStatusType = "pending"
+    route_fidelity: RouteFidelityType = "direct_geoip"
     transit_asns: list[int] = Field(default_factory=list)
     transit_orgs: list[str] = Field(default_factory=list)
     route_hops: list[FlowHopSummary] = Field(default_factory=list)
+
+
+class UdpRecentEvent(BaseModel):
+    id: str
+    flow_id: str
+    app_name: str
+    app_category: AppCategoryType = "Other"
+    service_name: str = ""
+    pid: int = 0
+    local_port: int = 0
+    remote_ip: str
+    remote_port: int = 0
+    app_protocol: str = "UDP"
+    domain: str = ""
+    category: CategoryType = "normal"
+    city: str = "Unknown"
+    country: str = "Unknown"
+    country_code: str = "XX"
+    lat: float = 0.0
+    lng: float = 0.0
+    packets_sent: int = 0
+    packets_recv: int = 0
+    bytes_sent: int = 0
+    bytes_recv: int = 0
+    first_seen: float = 0.0
+    last_seen: float = 0.0
+    is_active: bool = True
 
 
 class TracerouteHop(BaseModel):
@@ -128,6 +167,7 @@ class TracerouteHop(BaseModel):
     lng: Optional[float] = None
     is_timeout: bool = False
     is_private: bool = False
+    verified_by: str = "geoip"
     latency_delta_ms: Optional[float] = None
     distance_km: Optional[float] = None
 
@@ -226,6 +266,11 @@ class EngineStatus(BaseModel):
     satellite_count: int = 0
     cf_edge_colo: str = ""
     cf_edge_city: str = ""
+    cf_warp_status: str = ""
+    vpn_active: bool = False
+    vpn_adapter: str = ""
+    access_baseline_ms: float = 22.0
+    google_geolocation_configured: bool = False
     home: HomeLocation
     recording_session_id: Optional[str] = None
     recording_started_at: Optional[float] = None

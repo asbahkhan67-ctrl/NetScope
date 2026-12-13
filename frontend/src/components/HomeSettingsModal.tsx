@@ -6,12 +6,14 @@ import {
   Crosshair,
   ExternalLink,
   Info,
+  KeyRound,
   Loader2,
   LocateFixed,
   MapPin,
   RefreshCw,
   Search,
   ShieldCheck,
+  Smartphone,
   Terminal,
   X,
   Zap,
@@ -21,6 +23,7 @@ import type {
   EngineStatus,
   GeocodeResult,
   HomeLocation,
+  PhoneSyncStatus,
 } from '../types/network';
 import { countryFlag } from '../utils/format';
 
@@ -37,9 +40,16 @@ interface HomeSettingsModalProps {
     lng: number;
     auto_detect: boolean;
     detected_method?: string;
+    accuracy_m?: number | null;
+    location_source?: string;
   }) => Promise<void>;
   onAutoDetectHome: () => Promise<HomeLocation | null>;
   onDetectDeviceLocation: () => Promise<DeviceLocationResult | null>;
+  onSaveGoogleGeoKey?: (apiKey: string) => Promise<boolean>;
+  onOpenOsLocationSettings?: () => Promise<void>;
+  onStartPhoneSync?: () => Promise<PhoneSyncStatus | null>;
+  onPollPhoneSync?: () => Promise<PhoneSyncStatus | null>;
+  onStopPhoneSync?: () => Promise<void>;
   onRetryFullCapture: () => Promise<{
     scapy_active: boolean;
     native_capture_active?: boolean;
@@ -76,6 +86,11 @@ export function HomeSettingsModal({
   onSaveHome,
   onAutoDetectHome,
   onDetectDeviceLocation,
+  onSaveGoogleGeoKey,
+  onOpenOsLocationSettings,
+  onStartPhoneSync,
+  onPollPhoneSync,
+  onStopPhoneSync,
   onRetryFullCapture,
   onElevateCapture,
   onTogglePassiveMode,
@@ -92,6 +107,14 @@ export function HomeSettingsModal({
   const [detectingDevice, setDetectingDevice] = useState(false);
   const [detectBanner, setDetectBanner] = useState('');
   const [detectWarn, setDetectWarn] = useState(false);
+  const [detectOsStatus, setDetectOsStatus] = useState('');
+  const [coordsEdited, setCoordsEdited] = useState(false);
+  const [phoneSync, setPhoneSync] = useState<PhoneSyncStatus | null>(null);
+  const [startingPhoneSync, setStartingPhoneSync] = useState(false);
+  const [copiedPhoneUrl, setCopiedPhoneUrl] = useState(false);
+  const [showGoogleKeyBox, setShowGoogleKeyBox] = useState(false);
+  const [googleKeyInput, setGoogleKeyInput] = useState('');
+  const [savingGoogleKey, setSavingGoogleKey] = useState(false);
   const [retryingPcap, setRetryingPcap] = useState(false);
   const [elevating, setElevating] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -107,11 +130,34 @@ export function HomeSettingsModal({
     if (open) {
       setDetectBanner('');
       setDetectWarn(false);
+      setDetectOsStatus('');
+      setCoordsEdited(false);
       setPcapBanner(null);
       setCityQuery('');
       setCityResults([]);
+      setPhoneSync(null);
+    } else if (phoneSync?.active) {
+      onStopPhoneSync?.();
     }
   }, [open]);
+
+  // Poll live Phone GPS Sync session while waiting for the smartphone to submit its GNSS fix
+  useEffect(() => {
+    if (!open || !phoneSync?.active || !onPollPhoneSync) return;
+    const timer = window.setInterval(async () => {
+      const next = await onPollPhoneSync();
+      if (next) {
+        setPhoneSync(next);
+        if (next.completed) {
+          setDetectWarn(false);
+          setDetectBanner(
+            `Phone GPS locked (±${Math.round(next.accuracy_m || 10)} m)! Origin updated automatically.`,
+          );
+        }
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [open, phoneSync?.active, onPollPhoneSync]);
 
   // Keep form fields synced with persisted home coordinates
   useEffect(() => {
@@ -163,23 +209,54 @@ export function HomeSettingsModal({
     setDetectWarn(false);
     try {
       const res = await onDetectDeviceLocation();
+      setDetectOsStatus(res?.os_status || '');
       if (res?.precise && res.home) {
         setCity(res.home.city);
         setCountry(res.home.country);
         setCc(res.home.country_code);
         setLat(String(res.home.lat));
         setLng(String(res.home.lng));
-        setAutoDetect(true);
+        setAutoDetect(Boolean(res.home.auto_detect));
+        setCoordsEdited(false);
         setDetectBanner(`${res.message} — ${res.home.city}, ${res.home.country}`);
       } else if (res) {
         setDetectWarn(true);
         setDetectBanner(res.message);
       } else {
         setDetectWarn(true);
-        setDetectBanner('Could not reach device location service. Enable Windows Location + Wi-Fi or search your city below.');
+        setDetectBanner('Could not reach device location service. Use Phone GPS Sync or paste a Google Maps link below.');
       }
     } finally {
       setDetectingDevice(false);
+    }
+  };
+
+  const handleStartPhoneSync = async () => {
+    if (!onStartPhoneSync) return;
+    setStartingPhoneSync(true);
+    try {
+      const res = await onStartPhoneSync();
+      if (res) setPhoneSync(res);
+    } finally {
+      setStartingPhoneSync(false);
+    }
+  };
+
+  const handleSaveGoogleKey = async () => {
+    if (!onSaveGoogleGeoKey) return;
+    setSavingGoogleKey(true);
+    try {
+      const ok = await onSaveGoogleGeoKey(googleKeyInput);
+      setGoogleKeyInput('');
+      setShowGoogleKeyBox(false);
+      setDetectWarn(false);
+      setDetectBanner(
+        ok
+          ? 'Google Geolocation API key saved locally in data/settings.json. Click Detect Exact Device Location to use it.'
+          : 'Google Geolocation API key cleared.',
+      );
+    } finally {
+      setSavingGoogleKey(false);
     }
   };
 
@@ -258,12 +335,26 @@ export function HomeSettingsModal({
       ? 'Optional Npcap / libpcap'
       : 'Standard Safe Mode (Non-Admin)';
 
+  const isPreciseMethod = (m?: string) =>
+    m === 'device_gps' || m === 'os_wifi' || m === 'wifi_bssid' || m === 'phone_gps';
+
   const handleSave = async () => {
     const parsedLat = Number(lat);
     const parsedLng = Number(lng);
     if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) return;
     setSaving(true);
     try {
+      // Preserve verified GPS/Wi-Fi/Phone detection metadata unless the user manually edited coordinates
+      const preserveMethod =
+        !coordsEdited &&
+        Math.abs(parsedLat - home.lat) < 0.0001 &&
+        Math.abs(parsedLng - home.lng) < 0.0001 &&
+        Boolean(home.detected_method);
+      const nextMethod = preserveMethod
+        ? home.detected_method
+        : autoDetect
+          ? 'ip_auto'
+          : 'manual';
       await onSaveHome({
         city: city.trim() || 'Mianwali',
         country: country.trim() || 'Pakistan',
@@ -271,7 +362,9 @@ export function HomeSettingsModal({
         lat: Math.max(-90, Math.min(90, parsedLat)),
         lng: Math.max(-180, Math.min(180, parsedLng)),
         auto_detect: autoDetect,
-        detected_method: autoDetect ? 'ip_auto' : 'manual',
+        detected_method: nextMethod,
+        accuracy_m: preserveMethod ? home.accuracy_m : null,
+        location_source: preserveMethod ? home.location_source : '',
       });
       onClose();
     } finally {
@@ -341,19 +434,26 @@ export function HomeSettingsModal({
               </button>
             </div>
             <div className="text-[10px] text-slate-400 px-1 leading-snug">
-              {home.detected_method === 'device_gps' ? (
+              {isPreciseMethod(home.detected_method) ? (
                 <span className="text-emerald-300">
-                  Locked via Device GPS/Wi-Fi
-                  {home.accuracy_m ? ` (±${home.accuracy_m} m)` : ''}.
+                  Locked via{' '}
+                  {home.location_source ||
+                    (home.detected_method === 'phone_gps'
+                      ? 'Phone GNSS'
+                      : home.detected_method === 'wifi_bssid'
+                        ? 'Wi-Fi BSSID Triangulation'
+                        : home.detected_method === 'os_wifi'
+                          ? 'OS Wi-Fi Positioning'
+                          : 'Device GPS')}
+                  {home.accuracy_m ? ` (±${Math.round(home.accuracy_m)} m)` : ''}. Coordinates stay locked across IP changes.
                 </span>
               ) : (
                 <span>
                   Currently pinned to{' '}
                   <strong className="text-slate-200">
                     {home.city}, {home.country}
-                  </strong>
-                  . Desktop PCs on USB/Ethernet without GPS or fixed Wi-Fi routers stay locked to
-                  your pinned city instead of falling back to an inaccurate ISP IP hub.
+                  </strong>{' '}
+                  ({home.lat.toFixed(4)}, {home.lng.toFixed(4)}). Desktop PCs on USB tethering or Ethernet without GPS can get exact ±5 m coordinates by pasting a Google Maps link or syncing from your phone below.
                 </span>
               )}
             </div>
@@ -361,27 +461,100 @@ export function HomeSettingsModal({
 
           {detectBanner && (
             <div
-              className={`rounded-xl px-3 py-2 text-[11px] leading-snug border ${
+              className={`rounded-xl px-3 py-2 text-[11px] leading-snug border space-y-2 ${
                 detectWarn
                   ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
                   : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
               }`}
             >
-              {detectBanner}
+              <div>{detectBanner}</div>
+              {(detectOsStatus === 'denied' || detectOsStatus === 'disabled') &&
+                status?.platform === 'windows' &&
+                onOpenOsLocationSettings && (
+                  <button
+                    onClick={() => onOpenOsLocationSettings()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/50 text-amber-100 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Open Windows Location Settings
+                  </button>
+                )}
             </div>
           )}
 
-          {/* Global City Search Anywhere on Earth */}
+          {/* Sync Exact ±5m GPS from Phone (Solves USB-Tethered Desktops!) */}
+          <div className="rounded-xl bg-slate-900/75 border border-slate-800 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold text-sky-200 flex items-center gap-1.5">
+                <Smartphone className="w-3.5 h-3.5 text-sky-400" />
+                <span>Exact ±5 m Location from Your Phone (Android & iPhone)</span>
+              </div>
+              {onStartPhoneSync && (
+                <button
+                  onClick={handleStartPhoneSync}
+                  disabled={startingPhoneSync}
+                  className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {startingPhoneSync ? 'Starting...' : phoneSync?.active ? 'Restart Pair' : 'Live Phone Sync'}
+                </button>
+              )}
+            </div>
+            <div className="text-[10px] text-slate-400 leading-snug">
+              Fastest (5 seconds): open <strong className="text-slate-200">Google Maps</strong> on your phone → long-press your blue dot →{' '}
+              <strong className="text-slate-200">Share</strong> → copy link & paste it into the Search box below.
+            </div>
+            {phoneSync && (
+              <div className="rounded-lg bg-slate-950/90 border border-slate-700/80 p-2.5 space-y-1.5 text-[11px]">
+                <div className="text-slate-200 leading-snug">{phoneSync.message}</div>
+                {phoneSync.url && (
+                  <div className="flex items-center gap-1.5">
+                    <code className="flex-1 truncate rounded bg-slate-900 px-2 py-1 text-[10px] font-mono-tech text-emerald-300 border border-slate-800">
+                      {phoneSync.url}
+                    </code>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard?.writeText(phoneSync.url).catch(() => {});
+                        setCopiedPhoneUrl(true);
+                        window.setTimeout(() => setCopiedPhoneUrl(false), 1800);
+                      }}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      {copiedPhoneUrl ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedPhoneUrl ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                )}
+                {phoneSync.active && (
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>Expires in {phoneSync.expires_in_sec}s · One-time token</span>
+                    {onStopPhoneSync && (
+                      <button
+                        onClick={async () => {
+                          await onStopPhoneSync();
+                          setPhoneSync(null);
+                        }}
+                        className="text-rose-300 hover:text-rose-200 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Global Street / Google Maps Link / Coordinate / City Search */}
           <div className="space-y-1.5 relative">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              Search Any City on Earth
+              Search Street, City, Coordinates, or Paste Google Maps Link
             </div>
             <div className="relative flex items-center">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 pointer-events-none" />
               <input
                 value={cityQuery}
                 onChange={(e) => setCityQuery(e.target.value)}
-                placeholder="Type any city worldwide (e.g. Mianwali, Dubai, Riyadh, Berlin, Tokyo)..."
+                placeholder="Paste maps.app.goo.gl link, 32.5839, 71.5370, street, or city..."
                 className="w-full rounded-xl bg-slate-900/85 border border-slate-700 focus:border-sky-400 pl-9 pr-8 py-2 text-xs text-white placeholder-slate-400 outline-none"
               />
               {searching && (
@@ -401,6 +574,7 @@ export function HomeSettingsModal({
                       setLat(String(r.lat));
                       setLng(String(r.lng));
                       setAutoDetect(false);
+                      setCoordsEdited(true);
                       setCityQuery('');
                       setCityResults([]);
                     }}
@@ -411,7 +585,7 @@ export function HomeSettingsModal({
                       {r.region ? `, ${r.region}` : ''}, {r.country}
                     </span>
                     <span className="font-mono-tech text-[10px] text-slate-400 shrink-0">
-                      {r.lat.toFixed(2)}°, {r.lng.toFixed(2)}°
+                      {r.lat.toFixed(4)}°, {r.lng.toFixed(4)}°
                     </span>
                   </button>
                 ))}
@@ -438,6 +612,7 @@ export function HomeSettingsModal({
                     setLat(String(p.lat));
                     setLng(String(p.lng));
                     setAutoDetect(false);
+                    setCoordsEdited(true);
                   }}
                   className="px-2.5 py-1 rounded-lg bg-slate-900/80 hover:bg-sky-500/20 border border-slate-700/70 hover:border-sky-400/50 text-xs text-slate-200 cursor-pointer"
                 >
@@ -476,6 +651,7 @@ export function HomeSettingsModal({
                   onChange={(e) => {
                     setLat(e.target.value);
                     setAutoDetect(false);
+                    setCoordsEdited(true);
                   }}
                   className="w-full rounded-xl bg-slate-900/80 border border-slate-700 px-3 py-1.5 text-xs font-mono-tech text-white outline-none focus:border-sky-400"
                 />
@@ -487,6 +663,7 @@ export function HomeSettingsModal({
                   onChange={(e) => {
                     setLng(e.target.value);
                     setAutoDetect(false);
+                    setCoordsEdited(true);
                   }}
                   className="w-full rounded-xl bg-slate-900/80 border border-slate-700 px-3 py-1.5 text-xs font-mono-tech text-white outline-none focus:border-sky-400"
                 />
@@ -502,6 +679,42 @@ export function HomeSettingsModal({
               />
               <span>Auto-update origin automatically if my Internet IP / VPN changes</span>
             </label>
+
+            {onSaveGoogleGeoKey && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowGoogleKeyBox((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-[10px] text-slate-400 hover:text-sky-300 cursor-pointer"
+                >
+                  <KeyRound className="w-3 h-3" />
+                  <span>
+                    {status?.google_geolocation_configured
+                      ? 'Google Wi-Fi Geolocation API key configured (click to update/clear)'
+                      : 'Optional: Add local Google Geolocation API key for Wi-Fi positioning'}
+                  </span>
+                </button>
+                {showGoogleKeyBox && (
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <input
+                      type="password"
+                      value={googleKeyInput}
+                      onChange={(e) => setGoogleKeyInput(e.target.value)}
+                      placeholder="Paste Google Geolocation API key (leave blank to clear)..."
+                      className="flex-1 rounded-lg bg-slate-900/80 border border-slate-700 px-2.5 py-1.5 text-[11px] text-white outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveGoogleKey}
+                      disabled={savingGoogleKey}
+                      className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-[11px] font-semibold cursor-pointer"
+                    >
+                      {savingGoogleKey ? '...' : 'Save Key'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* System Diagnostics */}

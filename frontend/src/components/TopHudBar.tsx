@@ -19,6 +19,7 @@ import type {
   FocusMode,
   HomeLocation,
   PrivacyReport,
+  ProtocolFilter,
 } from '../types/network';
 import { countryFlag, formatBps, gradeColor } from '../utils/format';
 
@@ -37,6 +38,9 @@ interface TopHudBarProps {
   trackerCount: number;
   appCount: number;
   searchQuery: string;
+  protocolFilter: ProtocolFilter;
+  tcpCount: number;
+  udpCount: number;
   categoryFilter: CategoryType | 'all';
   appFilter: string;
   countryFilter: string;
@@ -45,6 +49,7 @@ interface TopHudBarProps {
   drawerOpen: boolean;
   onFocusModeChange: (m: FocusMode) => void;
   onSearchChange: (q: string) => void;
+  onProtocolFilterChange: (p: ProtocolFilter) => void;
   onCategoryChange: (c: CategoryType | 'all') => void;
   onAppFilterChange: (a: string) => void;
   onCountryFilterChange: (c: string) => void;
@@ -96,6 +101,9 @@ export function TopHudBar({
   trackerCount,
   appCount,
   searchQuery,
+  protocolFilter,
+  tcpCount,
+  udpCount,
   categoryFilter,
   appFilter,
   countryFilter,
@@ -104,6 +112,7 @@ export function TopHudBar({
   drawerOpen,
   onFocusModeChange,
   onSearchChange,
+  onProtocolFilterChange,
   onCategoryChange,
   onAppFilterChange,
   onCountryFilterChange,
@@ -131,7 +140,13 @@ export function TopHudBar({
         ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
         : 'bg-rose-500/20 text-rose-300 border-rose-500/40';
 
-  const hasFilters = Boolean(searchQuery || categoryFilter !== 'all' || appFilter || countryFilter);
+  const hasFilters = Boolean(
+    searchQuery ||
+      protocolFilter !== 'all' ||
+      categoryFilter !== 'all' ||
+      appFilter ||
+      countryFilter,
+  );
 
   return (
     <header className="pointer-events-none fixed top-3 left-3 right-3 z-30 flex items-center justify-between gap-2">
@@ -162,6 +177,17 @@ export function TopHudBar({
                 />
                 {modeLabel}
               </span>
+              {status?.vpn_active && !isReplayMode && !status?.demo_mode && (
+                <span
+                  className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[9px] font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-400/35"
+                  title={`Active VPN/tunnel detected: ${status.vpn_adapter || 'VPN'}`}
+                >
+                  {status.cf_warp_status?.toLowerCase() === 'on' ||
+                  status.cf_warp_status?.toLowerCase() === 'plus'
+                    ? 'WARP'
+                    : 'VPN'}
+                </span>
+              )}
             </div>
             <div className="text-[10px] text-slate-400 flex items-center gap-1.5 whitespace-nowrap">
               <span>{appCount} apps</span>
@@ -232,14 +258,14 @@ export function TopHudBar({
           ))}
         </div>
 
-        <div className="relative flex items-center">
+        <div className="relative flex items-center shrink-0">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search app, site..."
-            className="w-36 lg:w-44 xl:w-48 bg-slate-900/70 border border-slate-700/60 focus:border-sky-400/70 rounded-xl pl-8 pr-6 py-1.5 text-xs text-slate-100 placeholder-slate-400 outline-none transition-colors"
+            placeholder="Search..."
+            className="w-24 md:w-28 xl:w-32 2xl:w-44 bg-slate-900/70 border border-slate-700/60 focus:border-sky-400/70 rounded-xl pl-8 pr-6 py-1.5 text-xs text-slate-100 placeholder-slate-400 outline-none transition-colors"
           />
           {searchQuery && (
             <button
@@ -252,8 +278,54 @@ export function TopHudBar({
           )}
         </div>
 
+        {/* Global Protocol Filter: All | TCP | UDP */}
+        <div
+          className="flex items-center bg-slate-900/70 rounded-xl p-0.5 border border-slate-800 shrink-0"
+          role="group"
+          aria-label="Protocol filter"
+          title="Filter both the 3D globe and side panel by TCP streams or UDP packets/datagrams"
+        >
+          {(
+            [
+              {
+                id: 'all',
+                label: 'All',
+                count: null,
+                active: 'bg-slate-700/90 text-white border-slate-500/40',
+              },
+              {
+                id: 'TCP',
+                label: 'TCP',
+                count: tcpCount,
+                active: 'bg-sky-500/25 text-sky-200 border-sky-400/40',
+              },
+              {
+                id: 'UDP',
+                label: 'UDP',
+                count: udpCount,
+                active: 'bg-amber-500/25 text-amber-200 border-amber-400/40',
+              },
+            ] as const
+          ).map((p) => (
+            <button
+              key={p.id}
+              onClick={() => onProtocolFilterChange(p.id)}
+              className={`px-1.5 lg:px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer border flex items-center gap-1 ${
+                protocolFilter === p.id
+                  ? p.active
+                  : 'text-slate-400 hover:text-slate-200 border-transparent'
+              }`}
+            >
+              <span>{p.label}</span>
+              {p.count !== null && (
+                <span className="font-mono-tech text-[9px] opacity-80">{p.count}</span>
+              )}
+            </button>
+          ))}
+        </div>
+
         {/* Category Pills */}
-        <div className="hidden md:flex items-center bg-slate-900/60 rounded-xl p-0.5 border border-slate-800 shrink-0">
+        <div className="hidden xl:flex items-center bg-slate-900/60 rounded-xl p-0.5 border border-slate-800 shrink-0">
           {(
             [
               { id: 'all', label: 'All', active: 'bg-slate-700/90 text-white' },
@@ -315,6 +387,7 @@ export function TopHudBar({
           <button
             onClick={() => {
               onSearchChange('');
+              onProtocolFilterChange('all');
               onCategoryChange('all');
               onAppFilterChange('');
               onCountryFilterChange('');

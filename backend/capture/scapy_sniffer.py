@@ -343,7 +343,7 @@ class ScapySniffer:
         with self._lock:
             return self._ip_domains.get(key)
 
-    def get_active_udp_peers(self, max_age_sec: float = 15.0) -> list[tuple[int, str, int]]:
+    def get_active_udp_peers(self, max_age_sec: float = 30.0) -> list[tuple[int, str, int]]:
         """Return recently observed unconnected UDP flows as (local_port, remote_ip, remote_port)."""
         now = time.time()
         active: list[tuple[int, str, int]] = []

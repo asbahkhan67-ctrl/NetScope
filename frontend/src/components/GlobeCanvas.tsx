@@ -31,8 +31,96 @@ import {
   spreadDuplicateCoord,
   type Coord2D,
 } from '../utils/geo';
-import { cableRouteKey, satelliteRouteKey } from '../hooks/useCableRoutes';
+import {
+  cableRouteKey,
+  resolveCableRouteWithFallback,
+  satelliteRouteKey,
+} from '../hooks/useCableRoutes';
 import { categoryBadgeStyle, countryFlag, formatBps, formatDistance } from '../utils/format';
+
+export interface ClusteredHopPin {
+  label: string;
+  hops: TracerouteHop[];
+  primaryHop: TracerouteHop;
+  lat: number;
+  lng: number;
+  isTarget: boolean;
+}
+
+/**
+ * Group co-located traceroute hops within ~0.15 deg (~15 km) so earlier TTLs (e.g. 1-5 in
+ * origin city or 6-8 in Karachi) remain visible as a clean pill badge (`1-5`, `6-8`) instead
+ * of being buried under the final pin at those coordinates.
+ */
+export function clusterTracerouteHops(
+  hops: TracerouteHop[],
+  targetIp?: string,
+): ClusteredHopPin[] {
+  const clusters: ClusteredHopPin[] = [];
+  for (const hop of hops) {
+    if (hop.is_timeout || hop.lat === null || hop.lng === null) continue;
+    const isTarget = Boolean(targetIp && hop.ip === targetIp);
+    const hit = clusters.find(
+      (c) => Math.abs(c.lat - hop.lat!) < 0.15 && Math.abs(c.lng - hop.lng!) < 0.15,
+    );
+    if (hit) {
+      hit.hops.push(hop);
+      hit.primaryHop = hop;
+      if (isTarget) hit.isTarget = true;
+    } else {
+      clusters.push({
+        label: String(hop.ttl),
+        hops: [hop],
+        primaryHop: hop,
+        lat: hop.lat,
+        lng: hop.lng,
+        isTarget,
+      });
+    }
+  }
+  for (const c of clusters) {
+    if (c.hops.length === 1) {
+      c.label = String(c.hops[0].ttl);
+    } else {
+      const first = c.hops[0].ttl;
+      const last = c.hops[c.hops.length - 1].ttl;
+      c.label = first === last ? String(first) : `${first}-${last}`;
+    }
+  }
+  return clusters;
+}
+
+/** Build a geodesic polygon circle (in meters) around origin for the accuracy halo ring. */
+export function buildAccuracyCircleGeoJSON(
+  lat: number,
+  lng: number,
+  accuracyM: number | null | undefined,
+): GeoJSON.FeatureCollection {
+  if (!accuracyM || !Number.isFinite(accuracyM) || accuracyM <= 0) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const radiusKm = Math.max(0.08, Math.min(80, accuracyM / 1000));
+  const steps = 48;
+  const ring: [number, number][] = [];
+  const latRad = (lat * Math.PI) / 180;
+  const dLat = radiusKm / 111.32;
+  const dLng = radiusKm / (111.32 * Math.max(0.15, Math.cos(latRad)));
+  for (let i = 0; i <= steps; i++) {
+    const theta = (i / steps) * 2 * Math.PI;
+    ring.push([lng + dLng * Math.cos(theta), lat + dLat * Math.sin(theta)]);
+  }
+  const color = accuracyM <= 500 ? '#10b981' : accuracyM <= 5000 ? '#38bdf8' : '#f59e0b';
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        properties: { color, accuracy_m: accuracyM },
+        geometry: { type: 'Polygon', coordinates: [ring] },
+      },
+    ],
+  };
+}
 import { buildSolarTerminatorGeoJSON, registerLiveSolarProtocol } from '../utils/solarEarth';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 
@@ -237,6 +325,7 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
       'src-pulse-heads': { type: 'geojson', data: EMPTY_FC },
       'src-trace-arcs': { type: 'geojson', data: EMPTY_FC },
       'src-trace-pulse': { type: 'geojson', data: EMPTY_FC },
+      'src-home-accuracy': { type: 'geojson', data: EMPTY_FC },
     },
     layers: [
       {
@@ -420,11 +509,45 @@ function buildUnifiedGlobeStyle(): maplibregl.StyleSpecification {
         id: 'subsea-active-core',
         type: 'line',
         source: 'src-subsea-active',
+        filter: ['!', ['boolean', ['get', 'estimated'], false]],
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': ['get', 'color'],
           'line-width': ['get', 'coreWidth'],
           'line-opacity': ['get', 'coreOpacity'],
+        },
+      },
+      {
+        id: 'subsea-active-estimated',
+        type: 'line',
+        source: 'src-subsea-active',
+        filter: ['==', ['boolean', ['get', 'estimated'], false], true],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': ['*', ['get', 'coreWidth'], 0.88],
+          'line-dasharray': [2.6, 1.6],
+          'line-opacity': ['*', ['get', 'coreOpacity'], 0.78],
+        },
+      },
+      {
+        id: 'home-accuracy-fill',
+        type: 'fill',
+        source: 'src-home-accuracy',
+        paint: {
+          'fill-color': ['get', 'color'],
+          'fill-opacity': 0.14,
+        },
+      },
+      {
+        id: 'home-accuracy-ring',
+        type: 'line',
+        source: 'src-home-accuracy',
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 1.6,
+          'line-dasharray': [2.0, 1.5],
+          'line-opacity': 0.65,
         },
       },
       {
@@ -792,6 +915,8 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
 
     const flowByIdRef = useRef<Map<string, ConnectionFlow>>(new Map());
     const routeByFlowIdRef = useRef<Map<string, CableRouteInfo | null>>(new Map());
+    const lastCableRouteByFlowIdRef = useRef<Map<string, CableRouteInfo>>(new Map());
+    const lastHomeSigRef = useRef<string>('');
     const satRouteByFlowIdRef = useRef<Map<string, SatelliteRouteInfo | null>>(new Map());
     const satByIdRef = useRef<Map<number, LiveSatellite>>(new Map());
     const stationByIdRef = useRef<Map<string, GroundStation>>(new Map());
@@ -799,6 +924,12 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
 
     // Precompute Direct Arcs, Physical Submarine Cable Paths, AND Live LEO Satellite Relay Paths
     const precomputedArcs = useMemo<PrecomputedArc[]>(() => {
+      const homeSig = `${home.lat.toFixed(2)},${home.lng.toFixed(2)},${(home.country || '').toLowerCase()}`;
+      if (lastHomeSigRef.current !== homeSig) {
+        lastCableRouteByFlowIdRef.current.clear();
+        lastHomeSigRef.current = homeSig;
+      }
+
       const cityGroups = new Map<string, ConnectionFlow[]>();
       for (const f of flows) {
         const key = `${f.lat.toFixed(2)},${f.lng.toFixed(2)}`;
@@ -830,7 +961,12 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
 
         const rKey = cableRouteKey(home, f);
         const sKey = satelliteRouteKey(home, f);
-        const cRoute = cableRoutes.get(rKey) ?? null;
+        const cRoute = resolveCableRouteWithFallback(
+          cableRoutes,
+          lastCableRouteByFlowIdRef.current,
+          f.flow_id,
+          rKey,
+        );
         const sRoute = satelliteRoutes.get(sKey) ?? null;
         routeLookup.set(f.flow_id, cRoute);
         satRouteLookup.set(f.flow_id, sRoute);
@@ -1568,15 +1704,17 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
             routeMode === 'auto' && arc.flow.transport_medium === 'terrestrial_fiber';
 
           if (!isDomesticLand && arc.subseaSegments.length > 0) {
+            const isEstimatedCorridor = !Boolean(arc.cableRoute.hop_anchored);
             subseaFeatures.push({
               type: 'Feature',
               properties: {
                 flow_id: arc.flow.flow_id,
                 color: col,
                 selected: isSel,
+                estimated: isEstimatedCorridor,
                 coreWidth: isSel ? 4.0 : coreWidth + 0.35,
                 coreOpacity: baseCoreOpacity,
-                bloomOpacity: baseBloomOpacity,
+                bloomOpacity: isEstimatedCorridor ? baseBloomOpacity * 0.65 : baseBloomOpacity,
               },
               geometry: {
                 type: 'MultiLineString',
@@ -1686,16 +1824,18 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
       for (const m of hopMarkersRef.current) m.remove();
       hopMarkersRef.current = [];
 
-      for (const hop of traceGeometry.geoHops) {
-        if (hop.lat === null || hop.lng === null) continue;
-        const isTarget = hop.ip === activeTrace?.target_ip;
+      const clusteredPins = clusterTracerouteHops(traceGeometry.geoHops, activeTrace?.target_ip);
+      for (const pin of clusteredPins) {
+        const hop = pin.primaryHop;
+        const isMulti = pin.hops.length > 1;
         const el = document.createElement('div');
         el.className = 'netscope-hop-pin';
         el.style.cssText = `
-          width: 22px;
+          min-width: ${isMulti ? '28px' : '22px'};
           height: 22px;
+          padding: ${isMulti ? '0 5px' : '0'};
           border-radius: 9999px;
-          background: ${isTarget ? '#f43f5e' : '#f59e0b'};
+          background: ${pin.isTarget ? '#f43f5e' : '#f59e0b'};
           border: 2px solid #ffffff;
           color: #090d16;
           font-family: 'JetBrains Mono', monospace;
@@ -1705,9 +1845,12 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
           align-items: center;
           justify-content: center;
           cursor: pointer;
-          box-shadow: 0 0 14px ${isTarget ? 'rgba(244,63,94,0.85)' : 'rgba(245,158,11,0.85)'};
+          box-shadow: 0 0 14px ${pin.isTarget ? 'rgba(244,63,94,0.85)' : 'rgba(245,158,11,0.85)'};
         `;
-        el.textContent = String(hop.ttl);
+        el.textContent = pin.label;
+        el.title = pin.hops
+          .map((h) => `TTL ${h.ttl}: ${h.ip}${h.city ? ` (${h.city})` : ''}${h.rtt_ms !== null ? ` · ${h.rtt_ms}ms` : ''}`)
+          .join('\n');
         el.addEventListener('mouseenter', (ev) => {
           setHoverCard({ x: ev.clientX, y: ev.clientY, kind: 'hop', hop });
         });
@@ -1720,16 +1863,21 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
         });
 
         const marker = new maplibregl.Marker({ element: el, anchor: 'center' })
-          .setLngLat([hop.lng, hop.lat])
+          .setLngLat([pin.lng, pin.lat])
           .addTo(map);
         hopMarkersRef.current.push(marker);
       }
     }, [mapLoaded, traceGeometry, activeTrace?.target_ip]);
 
-    // 6. Sync Home Origin Animated Sonar Beacon Marker
+    // 6. Sync Home Origin Animated Sonar Beacon Marker & Real Accuracy Halo
     useEffect(() => {
       const map = mapRef.current;
       if (!map || !mapLoaded) return;
+
+      const accSrc = map.getSource('src-home-accuracy') as maplibregl.GeoJSONSource | undefined;
+      if (accSrc) {
+        accSrc.setData(buildAccuracyCircleGeoJSON(home.lat, home.lng, home.accuracy_m));
+      }
 
       homeMarkerRef.current?.remove();
       const wrap = document.createElement('div');
@@ -1749,7 +1897,7 @@ export const GlobeCanvas = forwardRef<GlobeCanvasHandle, GlobeCanvasProps>(
       homeMarkerRef.current = new maplibregl.Marker({ element: wrap, anchor: 'center' })
         .setLngLat([home.lng, home.lat])
         .addTo(map);
-    }, [mapLoaded, home.lat, home.lng]);
+    }, [mapLoaded, home.lat, home.lng, home.accuracy_m]);
 
     // 7. Instant Zero-Flicker Base Map Layer Switcher + Dynamic Atmospheric Sky Glow
     useEffect(() => {

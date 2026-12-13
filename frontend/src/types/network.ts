@@ -21,7 +21,15 @@ export type GeoConfidenceType =
   | 'verified_rdns'
   | 'anycast_edge'
   | 'rtt_physics'
+  | 'rtt_mismatch'
   | 'geoip';
+export type TraceStatusType = 'full' | 'partial' | 'blocked' | 'pending';
+export type RouteFidelityType =
+  | 'measured_hops'
+  | 'hop_anchored_cable'
+  | 'estimated_cable'
+  | 'direct_geoip';
+export type ProtocolFilter = 'all' | 'TCP' | 'UDP';
 export type BaseMapStyle = 'live' | 'satellite' | 'dark' | 'terrain';
 export type ProjectionMode = 'globe' | 'mercator';
 export type RouteMode = 'auto' | 'subsea' | 'satellite' | 'arcs' | 'hybrid';
@@ -55,6 +63,7 @@ export interface CableRouteInfo {
   carrier_matched?: boolean;
   matched_carriers?: string[];
   hop_anchored?: boolean;
+  route_fidelity?: RouteFidelityType;
 }
 
 export interface SatelliteHop {
@@ -140,9 +149,52 @@ export interface DeviceLocationResult {
   precise: boolean;
   source: string;
   accuracy_m: number | null;
+  os_status?: string;
+  wifi_aps_found?: number;
+  wifi_fixed_aps?: number;
   message: string;
   home: HomeLocation;
   ip_suggested_home?: HomeLocation;
+}
+
+export interface PhoneSyncStatus {
+  active: boolean;
+  mode: string;
+  url: string;
+  completed: boolean;
+  expired?: boolean;
+  expires_in_sec: number;
+  lat?: number | null;
+  lng?: number | null;
+  accuracy_m?: number | null;
+  message: string;
+}
+
+export interface UdpRecentEvent {
+  id: string;
+  flow_id: string;
+  app_name: string;
+  app_category: AppCategoryType;
+  service_name?: string;
+  pid: number;
+  local_port: number;
+  remote_ip: string;
+  remote_port: number;
+  app_protocol: string;
+  domain: string;
+  category: CategoryType;
+  city: string;
+  country: string;
+  country_code: string;
+  lat: number;
+  lng: number;
+  packets_sent: number;
+  packets_recv: number;
+  bytes_sent: number;
+  bytes_recv: number;
+  first_seen: number;
+  last_seen: number;
+  is_active: boolean;
 }
 
 export interface FlowHopSummary {
@@ -200,8 +252,10 @@ export interface ConnectionFlow {
   packets_recv: number;
   first_seen: number;
   last_seen: number;
+  last_activity_at?: number;
   is_active: boolean;
   is_encrypted: boolean;
+  rate_estimated?: boolean;
   rtt_ms?: number | null;
   is_anycast?: boolean;
   geo_corrected?: boolean;
@@ -211,6 +265,8 @@ export interface ConnectionFlow {
   transport_medium?: string;
   transport_evidence?: string;
   trace_verified?: boolean;
+  trace_status?: TraceStatusType;
+  route_fidelity?: RouteFidelityType;
   transit_asns?: number[];
   transit_orgs?: string[];
   route_hops?: FlowHopSummary[];
@@ -230,6 +286,7 @@ export interface TracerouteHop {
   lng: number | null;
   is_timeout: boolean;
   is_private: boolean;
+  verified_by?: string;
   latency_delta_ms: number | null;
   distance_km: number | null;
 }
@@ -336,6 +393,11 @@ export interface EngineStatus {
   satellite_count?: number;
   cf_edge_colo?: string;
   cf_edge_city?: string;
+  cf_warp_status?: string;
+  vpn_active?: boolean;
+  vpn_adapter?: string;
+  access_baseline_ms?: number;
+  google_geolocation_configured?: boolean;
   home: HomeLocation;
   recording_session_id: string | null;
   recording_started_at: number | null;

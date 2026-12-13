@@ -35,6 +35,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
 
+from backend.capture.psutil_poller import get_self_pid_tree
 from backend.capture.scapy_sniffer import (
     DomainRecord,
     FlowByteStats,
@@ -43,6 +44,20 @@ from backend.capture.scapy_sniffer import (
     parse_tls_client_hello_sni,
 )
 from backend.config import get_platform_name, is_admin_user
+
+_INVALID_ETW_PIDS: set[int] = {0, 4, 0xFFFFFFFF}
+
+
+def sanitize_etw_pid(payload_pid: int, header_pid: int = 0) -> int:
+    """
+    Validate a Windows ETW PID, rejecting kernel DPC sentinel values (`0`, `4` System, `0xFFFFFFFF`).
+    Prefers payload PID when valid, falling back to EventHeader.ProcessId only if valid.
+    """
+    if payload_pid > 0 and payload_pid not in _INVALID_ETW_PIDS:
+        return int(payload_pid)
+    if header_pid > 0 and header_pid not in _INVALID_ETW_PIDS:
+        return int(header_pid)
+    return 0
 from backend.enrichment.geoip import is_local_ipv6_lan, is_local_or_private
 
 # Well-known local/noise UDP ports excluded from internet UDP peer synthesis
@@ -679,6 +694,8 @@ class NativeKernelCapture:
         self._byte_stats_by_lport: dict[tuple[int, str, int, str], FlowByteStats] = defaultdict(FlowByteStats)
         # (local_port, remote_ip, remote_port) -> (last_seen_ts, pid)
         self._udp_peers: dict[tuple[int, str, int], tuple[float, int]] = {}
+        # Sticky (local_port, protocol) -> (pid, last_seen_ts) for DPC pid=0 / AF_PACKET attribution
+        self._port_pid_cache: dict[tuple[int, str], tuple[int, float]] = {}
 
         # Platform handles for clean shutdown
         self._win_session_handle: int = 0
@@ -691,6 +708,9 @@ class NativeKernelCapture:
         self._host_ips_ts: float = time.time()
 
     def _record_event(self, ev: ParsedKernelEvent, now: float) -> None:
+        eff_pid = sanitize_etw_pid(ev.pid, 0)
+        if eff_pid > 0 and eff_pid in get_self_pid_tree():
+            return
         with self._lock:
             if ev.dns_answer:
                 qname, ips, cnames = ev.dns_answer
@@ -712,6 +732,20 @@ class NativeKernelCapture:
                     source="tls_sni",
                     updated_at=now,
                 )
+
+            # Maintain sticky (local_port, protocol) -> PID cache so inbound DPC pid=0 packets
+            # inherit the sending process immediately without flickering to anonymous flows!
+            if ev.local_port > 0:
+                pk = (ev.local_port, ev.protocol)
+                if eff_pid > 0:
+                    self._port_pid_cache[pk] = (eff_pid, now)
+                else:
+                    cached_p = self._port_pid_cache.get(pk)
+                    if cached_p and (now - cached_p[1]) <= 60.0:
+                        eff_pid = cached_p[0]
+                        if eff_pid in get_self_pid_tree():
+                            return
+
             def _bump(st: FlowByteStats) -> None:
                 if ev.direction == "out":
                     st.bytes_sent += ev.size
@@ -722,15 +756,15 @@ class NativeKernelCapture:
                 st.last_seen = now
 
             _bump(self._byte_stats[(ev.remote_ip, ev.remote_port, ev.protocol)])
-            if ev.pid > 0:
-                _bump(self._byte_stats_by_pid[(ev.pid, ev.remote_ip, ev.remote_port, ev.protocol)])
+            if eff_pid > 0:
+                _bump(self._byte_stats_by_pid[(eff_pid, ev.remote_ip, ev.remote_port, ev.protocol)])
             if ev.local_port > 0:
                 _bump(self._byte_stats_by_lport[(ev.local_port, ev.remote_ip, ev.remote_port, ev.protocol)])
 
             if ev.protocol == "UDP" and ev.remote_port not in _NOISE_UDP_PORTS:
                 key = (ev.local_port, ev.remote_ip, ev.remote_port)
                 prev = self._udp_peers.get(key)
-                best_pid = ev.pid if ev.pid > 0 else (prev[1] if prev else 0)
+                best_pid = eff_pid if eff_pid > 0 else (prev[1] if prev else 0)
                 self._udp_peers[key] = (now, best_pid)
 
     def start(self) -> bool:
@@ -855,9 +889,8 @@ class NativeKernelCapture:
                     raw = ctypes.string_at(ud_ptr, min(ud_len, 64))
                     parsed = parse_windows_etw_network_event(ev_id, raw)
                     if parsed:
-                        # Prefer header PID if payload PID is 0
-                        if parsed.pid == 0 and rec.EventHeader.ProcessId > 0:
-                            parsed.pid = int(rec.EventHeader.ProcessId)
+                        # Validate payload & header PIDs, rejecting kernel DPC sentinels (0, 4, 0xFFFFFFFF)
+                        parsed.pid = sanitize_etw_pid(parsed.pid, int(rec.EventHeader.ProcessId))
                         self._record_event(parsed, now)
                 elif prov_d1 == dns_d1 and ev_id == 3008:
                     raw = ctypes.string_at(ud_ptr, min(ud_len, 4096))
@@ -999,7 +1032,17 @@ class NativeKernelCapture:
         with self._lock:
             return self._ip_domains.get(key)
 
-    def get_active_udp_peers(self, max_age_sec: float = 15.0) -> list[tuple[int, str, int, int]]:
+    def lookup_port_pid(self, local_port: int, protocol: str = "UDP", max_age_sec: float = 60.0) -> int:
+        if local_port <= 0:
+            return 0
+        now = time.time()
+        with self._lock:
+            hit = self._port_pid_cache.get((local_port, protocol))
+            if hit and (now - hit[1]) <= max_age_sec:
+                return hit[0]
+        return 0
+
+    def get_active_udp_peers(self, max_age_sec: float = 30.0) -> list[tuple[int, str, int, int]]:
         """Return recently observed live UDP flows as (local_port, remote_ip, remote_port, pid)."""
         now = time.time()
         active: list[tuple[int, str, int, int]] = []
@@ -1007,7 +1050,12 @@ class NativeKernelCapture:
             stale = []
             for key, (ts, pid) in self._udp_peers.items():
                 if (now - ts) <= max_age_sec:
-                    active.append((key[0], key[1], key[2], pid))
+                    eff_pid = pid
+                    if eff_pid <= 0 and key[0] > 0:
+                        cached_p = self._port_pid_cache.get((key[0], "UDP"))
+                        if cached_p and (now - cached_p[1]) <= 60.0:
+                            eff_pid = cached_p[0]
+                    active.append((key[0], key[1], key[2], eff_pid))
                 else:
                     stale.append(key)
             for key in stale:
@@ -1027,7 +1075,7 @@ class NativeKernelCapture:
             valid_pids = tuple(p for p in (pids or ()) if p > 0)
             valid_lports = tuple(p for p in (local_ports or ()) if p > 0)
 
-            # 1. Per-PID attribution (Windows ETW) prevents double-counting when multiple apps share an endpoint
+            pid_stats: Optional[FlowByteStats] = None
             if valid_pids and self._byte_stats_by_pid:
                 matched = [
                     self._byte_stats_by_pid.get((pid, norm_ip, remote_port, protocol))
@@ -1035,18 +1083,15 @@ class NativeKernelCapture:
                 ]
                 present = [m for m in matched if m is not None]
                 if present:
-                    return FlowByteStats(
+                    pid_stats = FlowByteStats(
                         bytes_sent=sum(m.bytes_sent for m in present),
                         bytes_recv=sum(m.bytes_recv for m in present),
                         packets_sent=sum(m.packets_sent for m in present),
                         packets_recv=sum(m.packets_recv for m in present),
                         last_seen=max(m.last_seen for m in present),
                     )
-                # If another PID owns stats for this endpoint, do not bleed its bytes into this PID
-                if (norm_ip, remote_port, protocol) in self._byte_stats:
-                    return None
 
-            # 2. Per-local-port attribution (Linux AF_PACKET / fallback)
+            lport_stats: Optional[FlowByteStats] = None
             if valid_lports and self._byte_stats_by_lport:
                 matched = [
                     self._byte_stats_by_lport.get((lp, norm_ip, remote_port, protocol))
@@ -1054,17 +1099,36 @@ class NativeKernelCapture:
                 ]
                 present = [m for m in matched if m is not None]
                 if present:
-                    return FlowByteStats(
+                    lport_stats = FlowByteStats(
                         bytes_sent=sum(m.bytes_sent for m in present),
                         bytes_recv=sum(m.bytes_recv for m in present),
                         packets_sent=sum(m.packets_sent for m in present),
                         packets_recv=sum(m.packets_recv for m in present),
                         last_seen=max(m.last_seen for m in present),
                     )
-                if (norm_ip, remote_port, protocol) in self._byte_stats:
-                    return None
 
-            # 3. Direct endpoint lookup (when caller did not specify pids/local_ports)
+            # Merge per-PID and per-local-port stats using max() per counter so Windows ETW
+            # DPC inbound packets (pid=0, captured in _byte_stats_by_lport) are NEVER lost
+            # while still preventing cross-app double counting!
+            if pid_stats is not None and lport_stats is not None:
+                return FlowByteStats(
+                    bytes_sent=max(pid_stats.bytes_sent, lport_stats.bytes_sent),
+                    bytes_recv=max(pid_stats.bytes_recv, lport_stats.bytes_recv),
+                    packets_sent=max(pid_stats.packets_sent, lport_stats.packets_sent),
+                    packets_recv=max(pid_stats.packets_recv, lport_stats.packets_recv),
+                    last_seen=max(pid_stats.last_seen, lport_stats.last_seen),
+                )
+            if lport_stats is not None:
+                return lport_stats
+            if pid_stats is not None:
+                return pid_stats
+
+            # If caller requested specific PIDs or local_ports and another process owns stats
+            # for this shared endpoint, return None rather than bleeding another app's bytes.
+            if (valid_pids or valid_lports) and (norm_ip, remote_port, protocol) in self._byte_stats:
+                return None
+
+            # Direct endpoint lookup (when caller did not specify pids/local_ports)
             st = self._byte_stats.get((norm_ip, remote_port, protocol))
             if not st:
                 return None
@@ -1095,9 +1159,12 @@ class NativeKernelCapture:
                     for k, _ in ordered[: len(table) - max_entries]:
                         table.pop(k, None)
 
-            udp_cutoff = now - 60.0
+            udp_cutoff = now - 90.0
             for k in [k for k, (ts, _pid) in self._udp_peers.items() if ts < udp_cutoff]:
                 self._udp_peers.pop(k, None)
+            port_cutoff = now - 60.0
+            for k in [k for k, (_pid, ts) in self._port_pid_cache.items() if ts < port_cutoff]:
+                self._port_pid_cache.pop(k, None)
 
 
 # =============================================================================

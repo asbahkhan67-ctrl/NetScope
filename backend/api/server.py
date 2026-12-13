@@ -19,14 +19,15 @@ mimetypes.add_type("application/javascript", ".mjs")
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 
 from backend.capture.manager import CaptureManager
 from backend.capture.native_capture import request_elevated_relaunch
-from backend.config import DEFAULT_HOST, DEFAULT_PORT, FRONTEND_DIST_DIR
+from backend.config import DEFAULT_HOST, DEFAULT_PORT, FRONTEND_DIST_DIR, get_platform_name
 from backend.enrichment.geoip import geocode_search, reverse_geocode
+from backend.enrichment.phone_gps import PhoneGpsSyncManager, build_phone_gps_html
 from backend.models import HomeLocation
 from backend.storage.database import NetScopeDatabase
 from backend.storage.demo_data import seed_demo_replay_session
@@ -82,6 +83,17 @@ class HomeUpdateRequest(BaseModel):
     location_source: str = ""
 
 
+class GoogleGeoKeyRequest(BaseModel):
+    api_key: str = ""
+
+
+class PhoneGpsSubmitRequest(BaseModel):
+    token: str
+    lat: float
+    lng: float
+    accuracy_m: Optional[float] = None
+
+
 class CableRouteTarget(BaseModel):
     key: str
     lat: float
@@ -100,6 +112,7 @@ class CableRoutesRequest(BaseModel):
 
 manager = CaptureManager(lazy=True)
 database = NetScopeDatabase()
+phone_gps_sync = PhoneGpsSyncManager()
 
 
 @asynccontextmanager
@@ -123,6 +136,7 @@ async def lifespan(_app: FastAPI):
             await database.finish_session(manager.recording_session_id)
             manager.recording_session_id = None
         await manager.stop()
+        phone_gps_sync.stop()
         await database.close()
 
 
@@ -156,6 +170,18 @@ async def get_flows():
         "flows": [f.model_dump() for f in manager.flows.values()],
         "home": manager.home.model_dump(),
         "count": len(manager.flows),
+    }
+
+
+@app.get("/api/udp-log")
+async def get_udp_log(limit: int = 150):
+    """Return the calm, bounded ring buffer of recent UDP bursts/sessions (who sent it & where it went)."""
+    events = manager.get_udp_recent_events(limit=limit)
+    return {
+        "events": events,
+        "count": len(events),
+        "full_capture_active": manager.full_capture_active,
+        "udp_sockets_hidden": 0 if (manager.full_capture_active or manager.demo_mode) else manager.udp_sockets_hidden,
     }
 
 
@@ -278,8 +304,91 @@ async def toggle_passive_mode(req: PassiveModeRequest):
 
 @app.post("/api/settings/home/device-location")
 async def detect_device_home():
-    """Google-Maps-style device location detection via Windows Wi-Fi/GPS Location Service + live ISP metadata."""
+    """Google-Maps-style device location detection via OS GPS/Wi-Fi + active Wi-Fi BSSID + ISP telemetry."""
     return await manager.auto_detect_device_home()
+
+
+@app.post("/api/settings/home/google-key")
+async def set_google_geolocation_key(req: GoogleGeoKeyRequest):
+    """Save or clear an optional local-only Google Geolocation API key (stored only in data/settings.json)."""
+    configured = manager.set_google_geolocation_api_key(req.api_key)
+    await manager.broadcast(manager.get_initial_snapshot())
+    return {"configured": configured, "status": manager.get_status().model_dump()}
+
+
+@app.post("/api/settings/home/open-os-location-settings")
+async def open_os_location_settings():
+    """Open Windows Location Privacy Settings cleanly when OS Location is disabled/denied."""
+    if get_platform_name() != "windows":
+        return {"opened": False, "message": "OS settings shortcut is only available on Windows."}
+    try:
+        os.startfile("ms-settings:privacy-location")  # type: ignore[attr-defined]
+        return {"opened": True, "message": "Opened Windows Location Settings."}
+    except Exception as exc:
+        return {"opened": False, "message": str(exc)}
+
+
+async def _apply_phone_gps_fix(lat: float, lng: float, accuracy_m: Optional[float]) -> HomeLocation:
+    rev = await reverse_geocode(lat, lng)
+    updated = manager.update_home_location(
+        HomeLocation(
+            city=rev.get("city") or manager.home.city,
+            country=rev.get("country") or manager.home.country,
+            country_code=str(rev.get("country_code") or manager.home.country_code).upper(),
+            lat=round(float(lat), 5),
+            lng=round(float(lng), 5),
+            public_ip=manager.home.public_ip,
+            auto_detect=False,
+            detected_method="phone_gps",
+            accuracy_m=round(float(accuracy_m), 1) if accuracy_m is not None else 10.0,
+            location_source="Phone GNSS",
+        )
+    )
+    await manager.broadcast({"type": "home_updated", "home": updated.model_dump()})
+    await manager.broadcast(manager.get_initial_snapshot())
+    return updated
+
+
+@app.post("/api/settings/home/phone-sync/start")
+async def start_phone_gps_sync():
+    """Start a short-lived (120 s) one-time-token Phone GPS Sync pairing session."""
+    loop = asyncio.get_running_loop()
+    active_port = int(getattr(app.state, "active_port", DEFAULT_PORT))
+
+    def _on_ephemeral_fix(lat: float, lng: float, acc: Optional[float]) -> None:
+        asyncio.run_coroutine_threadsafe(_apply_phone_gps_fix(lat, lng, acc), loop)
+
+    res = await loop.run_in_executor(
+        None, lambda: phone_gps_sync.start(main_port=active_port, on_fix=_on_ephemeral_fix)
+    )
+    return res
+
+
+@app.get("/api/settings/home/phone-sync/status")
+async def get_phone_gps_sync_status():
+    return phone_gps_sync.status()
+
+
+@app.post("/api/settings/home/phone-sync/stop")
+async def stop_phone_gps_sync():
+    phone_gps_sync.stop()
+    return {"stopped": True}
+
+
+@app.get("/phone-gps")
+async def serve_phone_gps_page(token: str = ""):
+    if not phone_gps_sync.verify_token(token):
+        raise HTTPException(status_code=403, detail="Invalid or expired Phone GPS Sync token")
+    return HTMLResponse(content=build_phone_gps_html(token))
+
+
+@app.post("/api/settings/home/phone-sync/submit")
+async def submit_phone_gps_fix(req: PhoneGpsSubmitRequest):
+    ok, msg = phone_gps_sync.consume_fix(req.token, req.lat, req.lng, req.accuracy_m)
+    if not ok:
+        raise HTTPException(status_code=403, detail=msg)
+    updated = await _apply_phone_gps_fix(req.lat, req.lng, req.accuracy_m)
+    return {"ok": True, "city": updated.city, "country": updated.country, "home": updated.model_dump()}
 
 
 @app.post("/api/capture/retry-pcap")

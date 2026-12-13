@@ -2,12 +2,84 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import time
 from dataclasses import dataclass
 from typing import Optional
 
 import psutil
+
+_VPN_ADAPTER_TOKENS: tuple[str, ...] = (
+    "cloudflarewarp",
+    "cloudflare warp",
+    "wireguard",
+    "wintun",
+    "tailscale",
+    "openvpn",
+    "nordlynx",
+    "proton",
+    "mullvad",
+    "zerotier",
+    "tun0",
+    "tun1",
+    "utun",
+    "wg0",
+    "wg1",
+    "ppp0",
+    "vpn",
+)
+
+_SELF_PID_CACHE: tuple[set[int], float] = ({os.getpid()}, 0.0)
+
+
+def get_self_pid_tree(force: bool = False) -> set[int]:
+    """
+    Return NetScope's own PID plus all live descendant child PIDs (e.g., pywebview WebView2
+    `msedgewebview2.exe` / Linux WebKit renderers) so NetScope never self-tracks its own
+    map-tile downloads or probes. Cached for 3 seconds.
+    """
+    global _SELF_PID_CACHE
+    now = time.time()
+    cached_pids, cached_ts = _SELF_PID_CACHE
+    if not force and (now - cached_ts) < 3.0:
+        return cached_pids
+    self_pid = os.getpid()
+    pids: set[int] = {self_pid}
+    try:
+        proc = psutil.Process(self_pid)
+        for child in proc.children(recursive=True):
+            if child.pid > 0:
+                pids.add(int(child.pid))
+    except Exception:
+        pass
+    _SELF_PID_CACHE = (pids, now)
+    return pids
+
+
+def detect_vpn_interface() -> tuple[bool, str]:
+    """Detect whether an active VPN / WARP / WireGuard / TUN network adapter is currently up."""
+    try:
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for iface, st in stats.items():
+            if not st.isup:
+                continue
+            low = iface.lower()
+            if any(tok in low for tok in _VPN_ADAPTER_TOKENS):
+                # Require at least one non-link-local IPv4 or IPv6 address on the VPN interface
+                if_addrs = addrs.get(iface) or []
+                has_ip = any(
+                    a.family in (socket.AF_INET, socket.AF_INET6)
+                    and a.address
+                    and not a.address.startswith(("127.", "::1", "fe80:"))
+                    for a in if_addrs
+                )
+                if has_ip:
+                    return (True, iface)
+    except Exception:
+        pass
+    return (False, "")
 
 FRIENDLY_APP_NAMES: dict[str, str] = {
     "chrome": "Google Chrome",
@@ -427,6 +499,7 @@ class PsutilPoller:
         self._last_io_time = 0.0
         self.last_system_bps_in = 0.0
         self.last_system_bps_out = 0.0
+        self.last_io_inaccessible_pids: set[int] = set()
 
     def _resolve_process(self, pid: Optional[int]) -> tuple[str, str, str]:
         if not pid or pid <= 0:
@@ -474,6 +547,7 @@ class PsutilPoller:
         """
         now = time.time()
         deltas: dict[int, int] = {}
+        inaccessible: set[int] = set()
         if len(self._pid_io_prev) > 512:
             cutoff = now - 30.0
             self._pid_io_prev = {k: v for k, v in self._pid_io_prev.items() if v[1] >= cutoff}
@@ -494,8 +568,12 @@ class PsutilPoller:
                     deltas[pid] = max(0, total - prev[0])
                 else:
                     deltas[pid] = 0
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, AttributeError, OSError):
+            except (psutil.AccessDenied, PermissionError):
                 deltas[pid] = 0
+                inaccessible.add(pid)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, AttributeError, OSError):
+                deltas[pid] = 0
+        self.last_io_inaccessible_pids = inaccessible
         return deltas
 
     def resolve_pid(self, pid: int) -> tuple[str, str, str]:
@@ -509,11 +587,12 @@ class PsutilPoller:
             conns = psutil.net_connections(kind="udp")
         except Exception:
             return port_map
+        self_pids = get_self_pid_tree()
         for c in conns:
             if not c.laddr or not c.laddr.port:
                 continue
             pid = int(c.pid or 0)
-            if pid <= 0:
+            if pid <= 0 or pid in self_pids:
                 continue
             pname, app_name, exe_path = self._resolve_process(pid)
             port_map[c.laddr.port] = (pid, pname, app_name, exe_path)
@@ -525,12 +604,16 @@ class PsutilPoller:
         `GetExtendedUdpTable` API when Npcap is not active.
         """
         count = 0
+        self_pids = get_self_pid_tree()
         try:
             conns = psutil.net_connections(kind="udp")
         except Exception:
             return 0
         for c in conns:
             if c.raddr:
+                continue
+            pid = int(c.pid or 0)
+            if pid in self_pids:
                 continue
             lip = (c.laddr.ip if c.laddr else "").split("%")[0].strip()
             lport = c.laddr.port if c.laddr else 0
@@ -565,6 +648,7 @@ class PsutilPoller:
             cutoff = time.time() - 60.0
             self._proc_cache = {k: v for k, v in self._proc_cache.items() if v[3] >= cutoff}
 
+        self_pids = get_self_pid_tree()
         for c in conns:
             if not c.raddr:
                 continue
@@ -589,6 +673,8 @@ class PsutilPoller:
             else:
                 status = raw_status or "UNKNOWN"
             pid = int(c.pid or 0)
+            if pid in self_pids:
+                continue
             if status in ("LISTEN", "CLOSE") or (status == "TIME_WAIT" and pid == 0):
                 continue
 
